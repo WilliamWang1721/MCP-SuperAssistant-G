@@ -8,7 +8,9 @@
   <a href="README.md">中文</a> &bull; <strong>English</strong>
 </p>
 
-**MCP SuperAssistant G** is a community-enhanced Chrome extension based on [MCP SuperAssistant v0.7.3](https://github.com/srbhptl39/MCP-SuperAssistant/tree/v0.7.3) that lets web chats such as Gemini Web and Google AI Studio use local MCP tools directly. Compared to upstream, it focuses on fixing auto-submit and historical replay issues, shrinking tool prompts to save tokens, and adding out-of-the-box support for WebCodex and RTK. Download a prebuilt bundle from [GitHub Releases](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G/releases) to load directly in Chrome Developer mode, or build from source.
+**MCP SuperAssistant G** is a community-enhanced Chrome extension (based on [MCP SuperAssistant v0.7.3](https://github.com/srbhptl39/MCP-SuperAssistant/tree/v0.7.3)) that **turns Gemini Web and Google AI Studio into an AI coding agent for local project development**—by connecting local MCP servers (such as WebCodex), web chats can read and edit local files, run builds and tests, and automatically feed multi-step tool results back into the conversation for a full agent loop.
+
+Compared to upstream, it fixes multi-tool batching, stalled auto-submit, and historical replay issues, shrinks tool instructions to save tokens, and adds out-of-the-box support for WebCodex and RTK output compression. Download a prebuilt bundle from [GitHub Releases](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G/releases) to load directly in Chrome Developer mode, or build from source.
 
 The upstream baseline is commit `30bb204`. [`main` holds the upstream source snapshot, and `custom` is this project's default branch](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G/compare/main...custom).
 

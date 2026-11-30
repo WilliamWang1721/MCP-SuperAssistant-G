@@ -8,7 +8,9 @@
   <strong>中文</strong> &bull; <a href="README.en.md">English</a>
 </p>
 
-**MCP SuperAssistant G** 是基于 [原版 MCP SuperAssistant v0.7.3](https://github.com/srbhptl39/MCP-SuperAssistant/tree/v0.7.3) 的社区增强版 Chrome 扩展，让 Gemini 网页版、Google AI Studio 等网页 AI 直接使用本地 MCP 工具。相比原版，重点修复了自动发送与历史对话回放问题，大幅精简了省 token 的工具说明，并针对 WebCodex 与 RTK 做了开箱适配。可直接下载 [GitHub Releases](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G/releases) 中的预构建扩展包在 Chrome 开发者模式加载使用，也可从源码自行构建。
+**MCP SuperAssistant G** 是一款社区增强版 Chrome 扩展（基于 [原版 MCP SuperAssistant v0.7.3](https://github.com/srbhptl39/MCP-SuperAssistant/tree/v0.7.3)），**让 Gemini 网页版与 Google AI Studio 也能像 AI Coding Agent 一样直接参与本地项目开发**——通过连接本地 MCP 工具（如 WebCodex），模型可以在网页对话里自动读取/修改本地代码、执行构建与测试命令，并将多轮工具结果自动回传，形成完整的“思考 → 调用工具 → 看结果 → 继续迭代”闭环。
+
+相比原版，本项目重点修复了多工具并发合批、自动发送卡住与历史对话误回放等高频断点，大幅精简了省 token 的工具说明，并针对 WebCodex 与 RTK 输出压缩做了开箱适配。你可以直接下载 [GitHub Releases](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G/releases) 中的预构建扩展包在 Chrome 开发者模式加载使用，也可从源码自行构建。
 
 原版基线为 `30bb204`。 [`main` 保存原版源码快照，`custom` 是本项目的默认分支](https://github.com/andrewngcanton-gif/MCP-SuperAssistant-G/compare/main...custom)。
 
