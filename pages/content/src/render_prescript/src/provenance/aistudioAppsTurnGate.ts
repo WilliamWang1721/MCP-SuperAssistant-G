@@ -7,6 +7,7 @@ import {
   resetSpaNavigationForTests,
   wasUserInitiatedRouteChange,
 } from './spaNavigation';
+import { getKnownAdvertisedToolNames, isLocalMetaTool } from '../utils/metaToolNames';
 
 const AISTUDIO_HOST = 'aistudio.google.com';
 const STOP_LABEL_RE = /^(stop|cancel|停止|中止)/i;
@@ -437,7 +438,7 @@ export const canAistudioAppsAutoExecute = (element: HTMLElement | null, function
   if (functionName) {
     const enabled = (window as any).__mcpToolEnablement as string[] | undefined;
     if (Array.isArray(enabled)) {
-      const isMeta = functionName === 'get_tool_schema' || functionName === 'tool_lookup';
+      const isMeta = isLocalMetaTool(functionName, getKnownAdvertisedToolNames(enabled));
       if (isMeta ? enabled.length === 0 : !enabled.includes(functionName)) {
         return false;
       }

@@ -19,6 +19,7 @@ export interface AdvertisedTool {
 export interface WebCodexFileTools {
   editProjectFiles?: string;
   runShell?: string;
+  runScript?: string;
   searchProjectTexts?: string;
   readFiles?: string;
 }
@@ -26,6 +27,7 @@ export interface WebCodexFileTools {
 const BASE_NAMES = [
   'edit_project_files',
   'run_shell',
+  'run_script',
   'work_on_project',
   'list_projects',
   'search_project_texts',
@@ -66,7 +68,14 @@ export const resolveWebCodexFileTools = (tools: AdvertisedTool[] | undefined): W
   }
 
   const hasGuidedTool = (group: Map<BaseName, string> | undefined): group is Map<BaseName, string> =>
-    !!(group && (group.has('edit_project_files') || group.has('search_project_texts') || group.has('read_files')));
+    !!(
+      group &&
+      (group.has('edit_project_files') ||
+        group.has('search_project_texts') ||
+        group.has('read_files') ||
+        group.has('run_shell') ||
+        group.has('run_script'))
+    );
 
   // Prefer an explicit WebCodex namespace, even when run_shell is disabled there. Fall back only
   // to an unqualified local server that also advertises work_on_project or list_projects with run_shell.
@@ -88,19 +97,21 @@ export const resolveWebCodexFileTools = (tools: AdvertisedTool[] | undefined): W
   const group = candidates[0];
   const edit = group.get('edit_project_files');
   const shell = group.get('run_shell');
+  const script = group.get('run_script');
   const search = group.get('search_project_texts');
   const read = group.get('read_files');
-  if (!edit && !search && !read) return null;
+  if (!edit && !shell && !script && !search && !read) return null;
 
   return {
     ...(edit ? { editProjectFiles: edit } : {}),
     ...(shell ? { runShell: shell } : {}),
+    ...(script ? { runScript: script } : {}),
     ...(search ? { searchProjectTexts: search } : {}),
     ...(read ? { readFiles: read } : {}),
   };
 };
 
-/** Concise shared English section; '' when no WebCodex search/read/edit tool is advertised. */
+/** Concise shared English section; '' when no WebCodex search/read/edit/script tool is advertised. */
 export const buildWebCodexFileEditGuidance = (tools: AdvertisedTool[] | undefined): string => {
   const names = resolveWebCodexFileTools(tools);
   if (!names) return '';
@@ -110,7 +121,7 @@ export const buildWebCodexFileEditGuidance = (tools: AdvertisedTool[] | undefine
   const searchReadClauses: string[] = [];
   if (names.searchProjectTexts) {
     searchReadClauses.push(
-      `In \`${names.searchProjectTexts}\`, put optional \`path\` inside each \`queries[]\` item (never top-level) and omit \`context_before\`/\`context_after\` (<= 5 only for unique definitions).`,
+      `In \`${names.searchProjectTexts}\`, start from \`{project, queries: [{pattern, path?}]}\` (keep \`path\` inside \`queries[]\`; use only schema-declared top-level fields; omit \`context_before\`/\`context_after\`, <=5 only for unique defs).`,
     );
   }
   if (names.readFiles) {
@@ -124,12 +135,24 @@ export const buildWebCodexFileEditGuidance = (tools: AdvertisedTool[] | undefine
 
   if (names.editProjectFiles) {
     bullets.push(
-      `- \`${names.editProjectFiles}\` requires nested JSON (\`project\`, \`changes\` with \`kind\`+\`path\`). Skip it for multiline, quote-heavy, or angle-bracket edits, and never retry after an error.`,
+      `- \`${names.editProjectFiles}\`: \`project\` and \`changes[]\` with \`kind\`+\`path\`. Skip multiline, quote-heavy or angle-bracket edits. Never retry on error.`,
     );
+  }
+
+  if (names.runShell) {
+    const scriptHint = names.runScript
+      ? `Large/nested-quote scripts (read/parse/edit): \`${names.runScript}\`.`
+      : 'Split long scripts.';
     bullets.push(
-      names.runShell
-        ? `- Use \`${names.runShell}\` via single-quoted \`<<'EOF'\`/\`@'...'@\` and literal \`replace\`/\`split\`/\`join\` (no inline escaped regexes; within project scope); if unavailable, stop and report.`
-        : `- No WebCodex \`run_shell\` is available; stop and report instead of inventing tools (within project permissions/scope).`,
+      `- ${scriptHint} \`${names.runShell}\`: \`shell:"bash"\`+\`<<'EOF'\`. Default PowerShell: omit \`shell\`, pipe a multiline here-string to \`python -\`. No long/quoted \`python -c\`. \`replace/split/join\` or \`r'...'\`; verify edits in same call.`,
+    );
+  } else if (names.runScript) {
+    bullets.push(
+      `- Scripts/edits via \`${names.runScript}\`: literal \`replace\`/\`split\`/\`join\` or Python \`r'...'\` for backslashes; verify edited lines in same call.`,
+    );
+  } else if (names.editProjectFiles) {
+    bullets.push(
+      `- No WebCodex \`run_shell\` is available; stop and report instead of inventing tools (within project permissions/scope).`,
     );
   }
 

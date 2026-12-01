@@ -1,6 +1,6 @@
 import { CONFIG } from '../core/config';
 import { rememberAistudioRenderedChunk } from '../provenance/aistudioTurnGate';
-import { applyThemeClass, isDarkTheme } from '../utils/themeDetector';
+import { applyThemeClass } from '../utils/themeDetector';
 import { createLogger } from '@extension/shared/lib/logger';
 import { bindI18nDomSync, setI18nAttr, setI18nText, type MessageKey } from '@extension/shared';
 
@@ -167,25 +167,14 @@ const setupExpandCollapse = (
 };
 
 /**
- * Creates a themed container with consistent setup
+ * Creates the container for a result or system message card.
  */
-const createThemedContainer = (className: string, blockId: string): HTMLDivElement => {
+const createCardContainer = (className: string, blockId: string): HTMLDivElement => {
   const container = document.createElement('div');
   container.className = className;
   container.setAttribute('data-block-id', blockId);
   container.style.width = '100%';
   container.style.boxSizing = 'border-box';
-
-  // Apply theme class
-  if (CONFIG.useHostTheme) {
-    applyThemeClass(container);
-    if (isDarkTheme()) {
-      container.classList.add('theme-dark');
-    } else {
-      container.classList.add('theme-light');
-    }
-  }
-
   return container;
 };
 
@@ -213,7 +202,7 @@ const renderSystemMessageBox = (block: HTMLElement, content: string, isReminder 
     block.setAttribute('data-block-id', blockId);
 
     // Create container
-    const systemContainer = createThemedContainer('function-block system-message-container', blockId);
+    const systemContainer = createCardContainer('function-block system-message-container', blockId);
 
     // Create header and expand button
     const config: ExpandableConfig = {
@@ -259,6 +248,9 @@ const renderSystemMessageBox = (block: HTMLElement, content: string, isReminder 
     systemContainer.appendChild(header);
     systemContainer.appendChild(expandableContent);
 
+    if (CONFIG.useHostTheme) {
+      applyThemeClass(systemContainer, block);
+    }
     if (userText) {
       const wrapper = document.createElement('div');
       const text = document.createElement('div');
@@ -356,7 +348,7 @@ const renderFunctionResultContent = (resultContent: string, contentArea: HTMLDiv
  * Creates a complete expandable block with header and content
  */
 const createExpandableBlock = (config: ExpandableConfig, contentArea: HTMLDivElement): HTMLDivElement => {
-  const container = createThemedContainer('function-block ' + config.className, config.blockId);
+  const container = createCardContainer('function-block ' + config.className, config.blockId);
   const { header, expandButton } = createExpandableHeader(config);
   const expandableContent = createExpandableContent();
 
@@ -450,6 +442,9 @@ export const renderFunctionResult = (block: HTMLElement, isProcessingRef: { curr
       // Create the complete expandable block
       const resultContainer = createExpandableBlock(config, contentArea);
 
+      if (CONFIG.useHostTheme) {
+        applyThemeClass(resultContainer, block);
+      }
       // Replace the original block with our rendered version
       replaceBlockContent(block, resultContainer);
 

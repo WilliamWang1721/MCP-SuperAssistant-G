@@ -1,18 +1,14 @@
 import { useToolStore } from '../stores/tool.store';
 import { resolveWebCodexFileTools } from '../components/sidebar/Instructions/webcodexInstructions';
+import {
+  GET_TOOL_SCHEMA,
+  META_TOOLS,
+  resolveMetaToolName,
+  TOOL_LOOKUP,
+  type MetaToolName,
+} from '../render_prescript/src/utils/metaToolNames';
 
-/**
- * Meta-tools — client-side discovery helpers that never reach the background /
- * MCP proxy. They read the enabled tool list (with schemas) already held in the tool
- * store and return compact `{ content: [{ type: 'text', text }] }` payloads.
- *
- * The names below are a fixed cross-agent contract: the compact prompt, the
- * functionBlock auto-run bypass, and the mcp-client intercept all reference
- * exactly these strings.
- */
-export const GET_TOOL_SCHEMA = 'get_tool_schema';
-export const TOOL_LOOKUP = 'tool_lookup';
-export const META_TOOLS = new Set<string>([GET_TOOL_SCHEMA, TOOL_LOOKUP]);
+export { GET_TOOL_SCHEMA, META_TOOLS, resolveMetaToolName, TOOL_LOOKUP, type MetaToolName };
 
 export interface MetaToolRecord {
   name: string;
@@ -150,7 +146,7 @@ export function buildUnknownToolError(
   enabledTools?: Set<string>,
   isLoadingEnablement?: boolean,
 ): string | null {
-  if (!toolName || META_TOOLS.has(toolName) || toolName.startsWith('browser_')) return null;
+  if (!toolName || resolveMetaToolName(toolName, availableTools) || toolName.startsWith('browser_')) return null;
   if (!availableTools || availableTools.length === 0) return null;
   if (availableTools.some(t => t.name === toolName)) return null;
 

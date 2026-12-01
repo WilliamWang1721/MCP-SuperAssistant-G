@@ -425,6 +425,17 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
     // A trusted click is the user's explicit action: it may run historical cards, but its result
     // still carries no provenance so automation cannot insert/submit it into a stale context.
     const isAutomaticClick = event ? event.isTrusted === false : false;
+    if (!isAutomaticClick && fnBlock) {
+      fnBlock.setAttribute('data-mcp-manual-executed', '1');
+      const manualBlockId = fnBlock.getAttribute('data-block-id');
+      if (manualBlockId) {
+        document.dispatchEvent(new CustomEvent('mcp:cancel-auto-execute', { detail: { blockId: manualBlockId } }));
+      }
+    }
+    if (isAutomaticClick && fnBlock?.getAttribute('data-mcp-manual-executed') === '1') {
+      logger.debug(`Blocked automatic execute click for manually executed call ${functionName}`);
+      return;
+    }
     if (isAistudioHost() && isAutomaticClick) {
       if (
         !provenance ||
@@ -451,7 +462,8 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
       } else {
         invocationId = createAistudioInvocationId('manual');
       }
-      if (provenance && !registerAistudioInvocation(provenance, callId, invocationId) && isAutomaticClick) {
+      const kind = isAutomaticClick ? 'automatic' : 'manual';
+      if (provenance && !registerAistudioInvocation(provenance, callId, invocationId, kind) && isAutomaticClick) {
         logger.debug(`Blocked duplicate automatic invocation registration for AI Studio call ${callId}`);
         return;
       }

@@ -350,6 +350,204 @@ function detectThemeWithScoring(): { theme: ThemeMode; confidence: number; score
   return { theme, confidence, scores: { dark: darkScore, light: lightScore } };
 }
 
+interface ParsedColor {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function parseAlphaToken(token: string | undefined): number {
+  if (token === undefined) return 1;
+  const trimmed = token.trim();
+  const value = Number.parseFloat(trimmed);
+  if (Number.isNaN(value)) return 1;
+  return clamp(trimmed.endsWith('%') ? value / 100 : value, 0, 1);
+}
+
+function parseRgbChannel(token: string): number | null {
+  const value = Number.parseFloat(token);
+  if (Number.isNaN(value)) return null;
+  return clamp(token.trim().endsWith('%') ? (value / 100) * 255 : value, 0, 255);
+}
+
+function parseRgbFunction(body: string): ParsedColor | null {
+  // Supports `rgb(1 2 3 / 0.5)`, `rgba(1, 2, 3, 0.5)`, and percentage channels.
+  const [channelPart, alphaPart] = body.split('/');
+  const tokens = channelPart
+    .trim()
+    .split(/[\s,]+/)
+    .filter(Boolean);
+  if (tokens.length < 3) return null;
+
+  const r = parseRgbChannel(tokens[0]);
+  const g = parseRgbChannel(tokens[1]);
+  const b = parseRgbChannel(tokens[2]);
+  if (r === null || g === null || b === null) return null;
+
+  const alphaToken = alphaPart !== undefined ? alphaPart : tokens[3];
+  return { r, g, b, a: parseAlphaToken(alphaToken) };
+}
+
+function parseSrgbFunction(body: string): ParsedColor | null {
+  // `color(srgb 0.1 0.2 0.3 / 50%)` — 0..1 channels (or percentages), optional alpha.
+  const [channelPart, alphaPart] = body.split('/');
+  const tokens = channelPart
+    .trim()
+    .split(/[\s,]+/)
+    .filter(Boolean);
+  if (tokens[0]?.toLowerCase() !== 'srgb' || tokens.length < 4) return null;
+
+  const channel = (token: string): number | null => {
+    const value = Number.parseFloat(token);
+    if (Number.isNaN(value)) return null;
+    const normalized = token.trim().endsWith('%') ? value / 100 : value;
+    return clamp(normalized, 0, 1) * 255;
+  };
+
+  const r = channel(tokens[1]);
+  const g = channel(tokens[2]);
+  const b = channel(tokens[3]);
+  if (r === null || g === null || b === null) return null;
+
+  return { r, g, b, a: parseAlphaToken(alphaPart) };
+}
+
+let colorProbeContext: CanvasRenderingContext2D | null | undefined;
+
+/**
+ * Normalizes any CSS Color 4 value Chromium accepts (oklab/oklch/lab/lch,
+ * color(display-p3 ...), named colors, ...) by round-tripping it through a 1×1
+ * Canvas 2D context. Returns null outside a browser or for invalid values.
+ */
+function parseColorWithCanvas(value: string): ParsedColor | null {
+  if (typeof document === 'undefined') return null;
+
+  if (colorProbeContext === undefined) {
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1;
+      canvas.height = 1;
+      colorProbeContext = canvas.getContext('2d', { willReadFrequently: true });
+    } catch {
+      colorProbeContext = null;
+    }
+  }
+  if (!colorProbeContext) return null;
+
+  try {
+    const ctx = colorProbeContext;
+    ctx.globalCompositeOperation = 'copy';
+    ctx.fillStyle = 'rgb(1, 2, 3)'; // sentinel; browsers keep it when the value is invalid
+    ctx.fillStyle = value;
+    if (ctx.fillStyle === 'rgb(1, 2, 3)' || ctx.fillStyle === '#010203') return null;
+
+    ctx.fillRect(0, 0, 1, 1);
+    const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+    return { r, g, b, a: a / 255 };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parses computed CSS colors (rgb/rgba with comma or space separators, `color(srgb ...)`,
+ * and hex) into RGBA, with a Canvas-based fallback for other CSS Color 4 formats.
+ */
+function parseCssColor(value: string): ParsedColor | null {
+  if (!value) return null;
+
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
+
+  const rgbMatch = normalized.match(/^rgba?\((.+)\)$/);
+  if (rgbMatch) return parseRgbFunction(rgbMatch[1]);
+
+  const colorMatch = normalized.match(/^color\((.+)\)$/);
+  if (colorMatch) {
+    const srgb = parseSrgbFunction(colorMatch[1]);
+    if (srgb) return srgb;
+    return parseColorWithCanvas(normalized);
+  }
+
+  const hexMatch = normalized.match(/^#([0-9a-f]{3,8})$/);
+  if (hexMatch) {
+    const hex = hexMatch[1];
+    const expand = (part: string) => parseInt(part.length === 1 ? part + part : part, 16);
+    if (hex.length === 3 || hex.length === 4) {
+      return {
+        r: expand(hex[0]),
+        g: expand(hex[1]),
+        b: expand(hex[2]),
+        a: hex.length === 4 ? expand(hex[3]) / 255 : 1,
+      };
+    }
+    if (hex.length === 6 || hex.length === 8) {
+      return {
+        r: expand(hex.slice(0, 2)),
+        g: expand(hex.slice(2, 4)),
+        b: expand(hex.slice(4, 6)),
+        a: hex.length === 8 ? expand(hex.slice(6, 8)) / 255 : 1,
+      };
+    }
+  }
+
+  // Remaining computed formats (oklab/oklch/lab/lch, display-p3, named colors).
+  return parseColorWithCanvas(normalized);
+}
+
+// A background must cover most of its parent before it decides the local theme;
+// lighter overlays (hover tints, bubbles) are composited onto the underlying surface.
+const OPAQUE_ALPHA = 0.85;
+const VISIBLE_ALPHA = 0.1;
+
+/**
+ * Resolves the theme of the surface a card actually sits on by walking up from the
+ * element to the nearest opaque background and compositing any semi-transparent
+ * layers above it. Returns null when no opaque ancestor background exists.
+ */
+function detectElementSurfaceTheme(element: HTMLElement | null): ThemeMode | null {
+  if (!element || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return null;
+
+  let node: HTMLElement | null = element;
+  const layers: ParsedColor[] = [];
+
+  while (node) {
+    let backgroundColor = '';
+    try {
+      backgroundColor = window.getComputedStyle(node).backgroundColor;
+    } catch {
+      break;
+    }
+
+    const color = parseCssColor(backgroundColor);
+    if (color && color.a > VISIBLE_ALPHA) {
+      layers.push(color);
+      if (color.a >= OPAQUE_ALPHA) break;
+    }
+
+    node = node.parentElement;
+  }
+
+  const bottom = layers[layers.length - 1];
+  if (!bottom || bottom.a < OPAQUE_ALPHA) return null;
+
+  let { r, g, b } = bottom;
+  for (let i = layers.length - 2; i >= 0; i--) {
+    const layer = layers[i];
+    r = layer.r * layer.a + r * (1 - layer.a);
+    g = layer.g * layer.a + g * (1 - layer.a);
+    b = layer.b * layer.a + b * (1 - layer.a);
+  }
+
+  const brightness = (r * 299 + g * 587 + b * 114) / 1000;
+  return brightness < 120 ? 'dark' : 'light';
+}
+
 /**
  * Utility function to calculate color brightness from various color formats
  * @param colorValue CSS color value (rgb, rgba, hex, hsl, etc.)
@@ -1177,11 +1375,15 @@ export function isDarkTheme(): boolean {
 }
 
 /**
- * Apply theme class to an element based on detected theme
+ * Apply theme class to an element based on the surface it renders on.
+ * For a detached card, use its intended mount parent if available. Otherwise, global
+ * detection is the fallback when the mount surface can't be determined.
  * @param element The element to apply theme class to
+ * @param mountParent Optional mount parent for a detached card
  */
-export function applyThemeClass(element: HTMLElement): void {
-  const theme = detectTheme();
+export function applyThemeClass(element: HTMLElement, mountParent?: HTMLElement | null): void {
+  const surfaceTheme = detectElementSurfaceTheme(mountParent ?? element.parentElement);
+  const theme = surfaceTheme ?? detectTheme();
 
   // Remove existing theme classes
   element.classList.remove('theme-light', 'theme-dark', 'theme-system');
@@ -1192,19 +1394,27 @@ export function applyThemeClass(element: HTMLElement): void {
   // Set data attribute for CSS targeting
   element.setAttribute('data-theme', theme);
 
-  logThemeDetection(`Applied theme class: theme-${theme}`, { element: element.className });
+  logThemeDetection(`Applied theme class: theme-${theme}`, {
+    element: element.className,
+    surfaceTheme: surfaceTheme ?? 'global',
+  });
 }
 
 /**
  * Update theme for all rendered function blocks
  */
 export function updateAllFunctionBlockThemes(): void {
-  if (renderedFunctionBlocks && renderedFunctionBlocks.size > 0) {
-    renderedFunctionBlocks.forEach((block, key) => {
-      applyThemeClass(block);
-    });
-    logThemeDetection(`Updated theme for ${renderedFunctionBlocks.size} function blocks`);
-  }
+  if (typeof document === 'undefined') return;
+
+  renderedFunctionBlocks.forEach(block => {
+    applyThemeClass(block, block.isConnected ? null : block._mcpSource?.parentElement);
+  });
+  // Result, reminder and system cards aren't in the tool-call registry.
+  const messageCards = document.querySelectorAll<HTMLElement>(
+    '.function-block.function-result-container[data-block-id][data-theme], ' +
+    '.function-block.system-message-container[data-block-id][data-theme]',
+  );
+  messageCards.forEach(card => applyThemeClass(card));
 }
 
 /**

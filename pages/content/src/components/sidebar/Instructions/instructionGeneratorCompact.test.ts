@@ -94,21 +94,28 @@ test('generateInstructionsCompact stays lean on Gemini and avoids legacy json fe
   (globalThis as any).location = { hostname: 'gemini.google.com' };
   try {
     const out = generateInstructionsCompact(makeWebCodexTools(), '', false, false);
-    assert.ok(out.length < 2790, `expected compact prompt < 2790 chars, got ${out.length}`);
+    assert.ok(out.length < 3020, `expected compact prompt < 3020 chars, got ${out.length}`);
     assert.ok(out.includes('WEBCODEX RULES'));
     assert.ok(
       out.includes(
-        'In `webcodex.search_project_texts`, put optional `path` inside each `queries[]` item (never top-level) and omit `context_before`/`context_after`',
+        'In `webcodex.search_project_texts`, start from `{project, queries: [{pattern, path?}]}` (keep `path` inside `queries[]`; use only schema-declared top-level fields; omit `context_before`/`context_after`',
       ),
     );
     assert.ok(out.includes('Combine needed file ranges into one `webcodex.read_files` call'));
     assert.ok(out.includes('use `start_line`+`limit`, not `end_line`'));
+    assert.ok(out.includes('Large/nested-quote scripts (read/parse/edit): `webcodex.run_script`'));
+    assert.ok(out.includes("`r'...'`") && out.includes('verify edits in same call'));
     assert.ok(out.includes('Gemini note: Never use Python'));
-    assert.ok(out.includes('python -c') && out.includes('PowerShell'));
+    assert.ok(out.includes('Avoid long/nested-quote inline commands (especially on Windows)'));
+    assert.ok(!out.includes('prefer python -c'));
     assert.ok(!out.includes('```json\n'));
     assert.ok(out.includes('listed or tool_lookup tools'));
+    assert.ok(out.includes('DISCOVERY (bare names only—no server prefix)'));
+    assert.ok(out.includes('get_tool_schema(names: ["webcodex.run_shell"])'));
+    assert.ok(out.includes("omit optional params you don't need (e.g. purpose)"));
     assert.ok(out.includes('More webcodex.* (12):'));
-    assert.ok(out.includes("<<'EOF'") && out.includes("@'...'@"));
+    assert.ok(out.includes('`shell:"bash"`+`<<\'EOF\'`'));
+    assert.ok(out.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
   } finally {
     (globalThis as any).location = prevLocation;
   }
@@ -116,19 +123,27 @@ test('generateInstructionsCompact stays lean on Gemini and avoids legacy json fe
 
 test('generateInstructionReminder is ultra-compact and includes core tools and WebCodex hint', () => {
   const out = generateInstructionReminder(makeWebCodexTools(), false);
-  assert.ok(out.length < 750, `expected reminder < 750 chars, got ${out.length}`);
+  assert.ok(out.length < 760, `expected reminder < 760 chars, got ${out.length}`);
   assert.ok(out.includes('[MCP SuperAssistant reminder]'));
   assert.ok(out.includes('webcodex.list_projects'));
   assert.ok(out.includes('(+12 more via tool_lookup)'));
   assert.ok(out.includes('webcodex.run_shell'));
-  assert.ok(!out.includes('python -c script'));
+  assert.ok(out.includes('webcodex.run_script'));
+  assert.ok(out.includes('large/nested-quote'));
+  assert.ok(out.includes('shell:"bash"+<<\'EOF\''));
+  assert.ok(out.includes('Bare tool_lookup/get_tool_schema'));
+  assert.ok(!out.includes('python -c'));
 
+  const withoutRunScript = makeWebCodexTools().filter(t => t.name !== 'webcodex.run_script');
   const prevLocation = (globalThis as any).location;
   (globalThis as any).location = { hostname: 'gemini.google.com' };
   try {
-    const geminiOut = generateInstructionReminder(makeWebCodexTools(), false);
-    assert.ok(geminiOut.includes('python -c script'), 'Gemini reminder should reinforce python -c');
-    assert.ok(geminiOut.length < 750, `expected Gemini reminder < 750 chars, got ${geminiOut.length}`);
+    const geminiOut = generateInstructionReminder(withoutRunScript, false);
+    assert.ok(!geminiOut.includes('webcodex.run_script'), 'disabled run_script must not be referenced');
+    assert.ok(!geminiOut.includes('python -c'), 'Gemini reminder should no longer encourage python -c');
+    assert.ok(geminiOut.includes('shell:"bash"+<<\'EOF\'') && geminiOut.includes('no long/quoted cmd'));
+    assert.ok(!geminiOut.includes("@'...'@"));
+    assert.ok(geminiOut.length < 760, `expected Gemini reminder < 760 chars, got ${geminiOut.length}`);
   } finally {
     (globalThis as any).location = prevLocation;
   }
@@ -141,6 +156,38 @@ test('generateInstructionReminder handles empty tools and optional RTK hint', ()
   assert.ok(withRtk.includes('webcodex.run_shell'));
   assert.ok(withRtk.includes('never wrap edits or scripts'));
   assert.ok(withRtk.length < 850, `expected reminder with RTK < 850 chars, got ${withRtk.length}`);
+
+  // Long namespace (`mcp__webcodex__`) must still stay strictly under the 850-char budget.
+  const longPrefixTools = makeWebCodexTools().map(t => ({
+    ...t,
+    name: t.name.replace(/^webcodex\./, 'mcp__webcodex__'),
+  }));
+  const longWithRtk = generateInstructionReminder(longPrefixTools, true);
+  assert.ok(longWithRtk.length < 850, `expected mcp__webcodex__ reminder with RTK < 850 chars, got ${longWithRtk.length}`);
+  assert.ok(longWithRtk.includes('RTK:'));
+  assert.ok(longWithRtk.includes('mcp__webcodex__run_shell'));
+  assert.ok(longWithRtk.includes('mcp__webcodex__run_script'));
+  assert.ok(longWithRtk.includes('large/nested-quote'));
+  assert.ok(longWithRtk.includes('shell:"bash"+<<\'EOF\''));
+  assert.ok(longWithRtk.includes('skip tree/grep & slow builds'));
+
+  const longNoRtk = generateInstructionReminder(longPrefixTools, false);
+  assert.ok(longNoRtk.length < 760, `expected mcp__webcodex__ reminder without RTK < 760 chars, got ${longNoRtk.length}`);
+  assert.ok(longNoRtk.includes('mcp__webcodex__run_script'));
+
+  // Extreme 150-char single tool name must still stay strictly under budget by folding all core names.
+  const veryLongName = 'custom_server.' + 'a'.repeat(136);
+  const extremeTools = [
+    { name: veryLongName, schema: '{}', description: 'Extreme long tool name.' },
+    ...makeWebCodexTools(),
+  ];
+  const extremeWithRtk = generateInstructionReminder(extremeTools, true);
+  assert.ok(extremeWithRtk.length < 850, `expected 150-char tool reminder with RTK < 850 chars, got ${extremeWithRtk.length}`);
+  assert.ok(extremeWithRtk.includes('available via tool_lookup') || extremeWithRtk.includes('more via tool_lookup'));
+
+  const extremeOnlyOne = [{ name: 's.' + 'z'.repeat(148), schema: '{}', description: 'Single 150-char tool.' }];
+  const extremeNoRtk = generateInstructionReminder(extremeOnlyOne, false);
+  assert.ok(extremeNoRtk.length < 760, `expected single 150-char tool reminder < 760 chars, got ${extremeNoRtk.length}`);
 });
 
 test('formatCompactParamSignature extracts concise required signatures while stripping _wc', () => {
@@ -311,8 +358,9 @@ test('generateInstructionsCompact includes inline core signatures to skip Turn-1
   assert.ok(out.includes('webcodex.search_project_texts(project, queries: {pattern}[]) —'));
   assert.ok(out.includes('webcodex.run_shell(project, command) —'));
   assert.ok(out.includes('webcodex.read_files(project, files: object[]) —'));
-  assert.ok(out.includes('Call core tools directly; never call get_tool_schema for listed core tools'));
-  assert.ok(out.length < 2860, `expected compact prompt with signatures < 2860 chars, got ${out.length}`);
+  assert.ok(out.includes('Call core tools directly when shown params suffice'));
+  assert.ok(out.includes('get_tool_schema(names: ["webcodex.run_shell"])'));
+  assert.ok(out.length < 3000, `expected compact prompt with signatures < 3000 chars, got ${out.length}`);
 });
 
 const makeWebCodex051CliTools = (prefix = 'webcodex.') => [
@@ -335,7 +383,8 @@ test('WebCodex v0.5.1 cli 9-tool surface injects run_shell RTK guidance and remi
   assert.ok(rtk.includes('`rtk rg`, `rtk find "*" <dir>`'));
   assert.ok(rtk.includes('on macOS/Linux `rtk ls` also works'));
   assert.ok(rtk.includes('avoid `rtk tree`/`grep`'));
-  assert.ok(rtk.includes('`rtk test <cmd>` or `rtk err <cmd>`'));
+  assert.ok(rtk.includes('`rtk test <cmd>`'));
+  assert.ok(rtk.includes('slow multi-package builds (like `pnpm build`) in `rtk`/`rtk err`'));
   assert.ok(rtk.includes('NEVER wrap file edits'));
   assert.ok(rtk.includes('First: discover project via `webcodex.list_projects`.'));
   assert.ok(rtk.includes('Windows pip: `rtk python -m pip`'));
@@ -344,7 +393,7 @@ test('WebCodex v0.5.1 cli 9-tool surface injects run_shell RTK guidance and remi
   assert.ok(compact.includes('RTK OUTPUT COMPRESSION (WebCodex `webcodex.run_shell`)'));
 
   const reminder = generateInstructionReminder(tools, true);
-  assert.ok(reminder.includes('git/rg/find or rtk test/err <cmd>; avoid rtk tree/grep'));
+  assert.ok(reminder.includes('skip tree/grep & slow builds'));
   assert.ok(reminder.includes('never wrap edits or scripts'));
   assert.ok(reminder.length < 850, `expected reminder with RTK < 850 chars, got ${reminder.length}`);
 });
@@ -361,11 +410,14 @@ test('WebCodex v0.5.0 surface prefers run_shell over run_process and falls back 
   const fallbackRtk = buildRtkInstructions(processOnly);
   assert.ok(fallbackRtk.includes('RTK OUTPUT COMPRESSION (WebCodex `webcodex.run_process` only)'));
   assert.ok(fallbackRtk.includes('Use executable `rtk` with original args'));
+  assert.ok(fallbackRtk.includes('slow multi-package builds (like `pnpm build`'));
   assert.ok(fallbackRtk.includes('call `webcodex.work_on_project` before the first command'));
 
   const fallbackReminder = generateInstructionReminder(processOnly, true);
   assert.ok(fallbackReminder.includes('webcodex.run_process'));
   assert.ok(fallbackReminder.includes('executable "rtk"'));
+  assert.ok(fallbackReminder.includes('skip slow builds/scripts'));
+  assert.ok(fallbackReminder.length < 850, `expected run_process reminder < 850 chars, got ${fallbackReminder.length}`);
 });
 
 test('Unqualified WebCodex v0.5.1 9-tool surface enables RTK, file-edit guidance, and compact partition', () => {
@@ -411,6 +463,23 @@ test('WebCodex search/read/edit rules adapt independently to disabled tools and 
   const reminderNoEdit = generateInstructionReminder(withoutEdit, false);
   assert.ok(!reminderNoEdit.includes('undefined'));
   assert.ok(!reminderNoEdit.includes('WebCodex edits:'));
+  assert.ok(reminderNoEdit.includes('WebCodex scripts:') && reminderNoEdit.includes('webcodex.run_script') && reminderNoEdit.includes('large/nested-quote'));
+
+  // Even when edit, search, and read are all disabled, run_script + run_shell guidance stays active.
+  const scriptsOnly = makeWebCodexTools().filter(
+    t => t.name === 'webcodex.run_shell' || t.name === 'webcodex.run_script' || t.name === 'webcodex.list_projects',
+  );
+  const guidanceScriptsOnly = buildWebCodexFileEditGuidance(scriptsOnly);
+  assert.ok(guidanceScriptsOnly.includes('WEBCODEX RULES'));
+  assert.ok(guidanceScriptsOnly.includes('webcodex.run_script'));
+  assert.ok(guidanceScriptsOnly.includes('webcodex.run_shell'));
+  assert.ok(!guidanceScriptsOnly.includes('edit_project_files'));
+  const reminderScriptsOnly = generateInstructionReminder(scriptsOnly, false);
+  assert.ok(
+    reminderScriptsOnly.includes('webcodex.run_script') &&
+      reminderScriptsOnly.includes('webcodex.run_shell') &&
+      reminderScriptsOnly.includes('large/nested-quote'),
+  );
 
   const searchOnly = withoutEdit.filter(t => t.name !== 'webcodex.read_files');
   const guidanceSearchOnly = buildWebCodexFileEditGuidance(searchOnly);
@@ -421,6 +490,14 @@ test('WebCodex search/read/edit rules adapt independently to disabled tools and 
   const guidanceReadOnly = buildWebCodexFileEditGuidance(readOnly);
   assert.ok(guidanceReadOnly.includes('webcodex.read_files'));
   assert.ok(!guidanceReadOnly.includes('search_project_texts'));
+
+  const withoutRunScript = makeWebCodexTools().filter(t => t.name !== 'webcodex.run_script');
+  const guidanceNoScript = buildWebCodexFileEditGuidance(withoutRunScript);
+  assert.ok(!guidanceNoScript.includes('run_script'), 'disabled run_script must not be referenced');
+  assert.ok(guidanceNoScript.includes('Split long scripts.'));
+  assert.ok(guidanceNoScript.includes('`shell:"bash"`+`<<\'EOF\'`'));
+  assert.ok(guidanceNoScript.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+  assert.ok(guidanceNoScript.includes('verify edits in same call') && !guidanceNoScript.includes("@'...'@"));
 
   assert.equal(
     buildWebCodexFileEditGuidance([

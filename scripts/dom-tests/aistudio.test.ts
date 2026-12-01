@@ -25,6 +25,8 @@ import { automationService } from '@src/services/automation.service';
 import { useUIStore } from '@src/stores/ui.store';
 import { useToolStore } from '@src/stores/tool.store';
 import { useAdapterStore } from '@src/stores/adapter.store';
+import { useConnectionStore } from '@src/stores/connection.store';
+import { contextBridge } from '@src/core/context-bridge';
 
 declare global {
   interface Window {
@@ -827,6 +829,303 @@ async function main() {
     const markers = panel.innerText.match(/MCP-(?:FAST|SLOW)/g) || [];
     assert(markers.join(',') === 'MCP-FAST,MCP-SLOW', 'Raw message contained both results; expanded card shows: ' + panel.innerText);
     assert(page.sentMessages.length === 2, 'Expanding must not send a second result message');
+  });
+
+  await runTest('Prefixed local meta-tools execute and auto-return on AI Studio Playground without hijacking real server tools or historical cards', async () => {
+    const origInit = contextBridge.initialize.bind(contextBridge);
+    const origSendMessage = contextBridge.sendMessage.bind(contextBridge);
+    const serverCalls: string[] = [];
+    const clientCalls: string[] = [];
+
+    (contextBridge as any).initialize = () => {};
+    (contextBridge as any).sendMessage = async (target: string, type: string, payload: any) => {
+      if (target === 'background' && type === 'mcp:call-tool') {
+        serverCalls.push(payload.toolName);
+        return { content: [{ type: 'text', text: `SERVER:${payload.toolName}` }] };
+      }
+      if (target === 'background' && type === 'connection:status-request') {
+        return { status: 'connected', isConnected: true };
+      }
+      return {};
+    };
+    const { mcpClient } = await import('@src/core/mcp-client');
+    await sleep(60); // Let McpClient's one-time requestInitialState() settle before scenarios configure useToolStore.
+    const origCallTool = mcpClient.callTool.bind(mcpClient);
+    (mcpClient as any).callTool = async (name: string, args: Record<string, unknown>) => {
+      clientCalls.push(name);
+      return origCallTool(name, args);
+    };
+
+    const runScenario = async (opts: {
+      path: string;
+      autoExecute: boolean;
+      autoDiscovery: boolean;
+      toolName: string;
+      paramsJson: string;
+      callId: number;
+      manualClick?: boolean;
+      availableTools: Array<{ name: string; description: string; schema: string }>;
+      enabledTools: string[];
+      historical?: boolean;
+      expectReply?: boolean;
+      autoExecuteDelay?: number;
+      manualClickDelayMs?: number;
+      remountDuringManualRun?: boolean;
+    }) => {
+      inputChips.teardown();
+      automationService.cleanup();
+      __resetAistudioTurnGateForTests();
+      clientCalls.length = 0;
+      serverCalls.length = 0;
+      timeOffset = 0;
+      window.__setMockPath(opts.path);
+
+      const page = mountAistudioDom();
+      setupStoresAndAdapter();
+      useConnectionStore.setState({ status: 'connected' });
+      useUIStore.setState(state => ({
+        ...state,
+        preferences: {
+          ...state.preferences,
+          autoExecute: opts.autoExecute,
+          autoDiscovery: opts.autoDiscovery,
+          autoInsert: true,
+          autoSubmit: true,
+          autoExecuteDelay: opts.autoExecuteDelay ?? 0,
+          autoInsertDelay: 0,
+          autoSubmitDelay: 0,
+        },
+      }));
+      useToolStore.setState(state => ({
+        ...state,
+        availableTools: opts.availableTools,
+        enabledTools: new Set(opts.enabledTools),
+      }));
+
+      (window as any).mcpClient = mcpClient;
+      initializeAistudioTurnGate();
+      await automationService.initialize();
+
+      const buildPre = () => {
+        const pre = document.createElement('pre');
+        pre.textContent = [
+          `{"type":"function_call_start","name":"${opts.toolName}","call_id":${opts.callId}}`,
+          opts.paramsJson,
+          `{"type":"function_call_end","call_id":${opts.callId}}`,
+        ].join('\n');
+        return pre;
+      };
+
+      let promptCount = 0;
+      if (opts.historical) {
+        const { block } = page.appendModelTurn(`hist-${opts.callId}`, '');
+        const pre = buildPre();
+        block.replaceWith(pre);
+        assert(renderFunctionCall(pre, { current: false }), 'Historical card should render');
+        await sleep(500);
+      } else {
+        page.ta.value = `Test ${opts.toolName}`;
+        page.ta.dispatchEvent(new Event('input', { bubbles: true }));
+        page.runBtn.dispatchEvent(makeTrustedEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+        promptCount = page.sentMessages.length;
+        page.appendUserTurn(`user-${opts.callId}`, page.sentMessages[0]);
+        await sleep(20);
+
+        const { block } = page.appendModelTurn(`model-${opts.callId}`, '');
+        const pre = buildPre();
+        block.replaceWith(pre);
+        assert(renderFunctionCall(pre, { current: false }), `Card ${opts.toolName} should render`);
+
+        if (opts.manualClick) {
+          await sleep(opts.manualClickDelayMs ?? 150);
+          assert(clientCalls.length === 0, `Manual-run card ${opts.toolName} must not auto-run before click`);
+          const btn = document.querySelector<HTMLButtonElement>('.function-block .execute-button');
+          assert(btn !== null, 'Manual Run button must exist');
+          // Invoke the Run handler directly (manual click; untrusted btn.click() is reserved for automatic dispatch).
+          const manualRun = (btn as any).onclick();
+          if (opts.remountDuringManualRun) {
+            const replacement = buildPre();
+            btn!.closest('.function-block')!.remove();
+            pre.replaceWith(replacement);
+            assert(renderFunctionCall(replacement, { current: false }), 'Remounted call should render');
+          }
+          await manualRun;
+        }
+      }
+
+      const expectReply = opts.expectReply ?? true;
+      const deadline = Date.now() + (expectReply ? 5500 : 1200);
+      while (page.sentMessages.length <= promptCount && Date.now() < deadline) await sleep(40);
+      // Observe the live page past the scheduled click before taking the result snapshot.
+      if (opts.manualClick && opts.autoExecuteDelay) await sleep((opts.autoExecuteDelay + 0.7) * 1000);
+      if (clientCalls.length === 0) await sleep(150);
+      return {
+        execCount: clientCalls.length,
+        serverCalls: [...serverCalls],
+        autoReturnCount: page.sentMessages.length - promptCount,
+        sentReply: page.sentMessages[promptCount] || '',
+      };
+    };
+
+    try {
+      const baseTools = [
+        { name: 'webcodex.run_shell', description: 'Run shell command.', schema: JSON.stringify({ type: 'object', properties: { project: { type: 'string' }, command: { type: 'string' } }, required: ['project', 'command'] }) },
+        { name: 'webcodex.read_files', description: 'Read files.', schema: '{}' },
+      ];
+      const baseEnabled = baseTools.map(t => t.name);
+
+      // 1. Bare get_tool_schema (autoDiscovery ON, autoExecute OFF) -> 1 exec, 1 return, 0 server calls
+      const s1 = await runScenario({
+        path: '/prompts/meta-1',
+        autoExecute: false,
+        autoDiscovery: true,
+        toolName: 'get_tool_schema',
+        paramsJson: '{"type":"parameter","key":"names","value":["webcodex.run_shell"]}',
+        callId: 101,
+        availableTools: baseTools,
+        enabledTools: baseEnabled,
+      });
+      assert(s1.execCount === 1 && s1.autoReturnCount === 1 && s1.serverCalls.length === 0, `Scenario 1 failed: ${JSON.stringify(s1)}`);
+      assert(s1.sentReply.includes('webcodex.run_shell'), `Scenario 1 missing schema: ${s1.sentReply}`);
+
+      // 2. Prefixed webcodex.get_tool_schema (autoDiscovery ON, autoExecute OFF) -> 1 exec, 1 return, 0 server calls
+      const s2 = await runScenario({
+        path: '/prompts/meta-2',
+        autoExecute: false,
+        autoDiscovery: true,
+        toolName: 'webcodex.get_tool_schema',
+        paramsJson: '{"type":"parameter","key":"names","value":["webcodex.run_shell"]}',
+        callId: 102,
+        availableTools: baseTools,
+        enabledTools: baseEnabled,
+      });
+      assert(s2.execCount === 1 && s2.autoReturnCount === 1 && s2.serverCalls.length === 0, `Scenario 2 failed: ${JSON.stringify(s2)}`);
+      assert(s2.sentReply.includes('webcodex.run_shell'), `Scenario 2 missing schema: ${s2.sentReply}`);
+
+      // 3. Prefixed mcp__webcodex__tool_lookup (autoExecute ON, autoDiscovery OFF) -> 1 exec, 1 return, 0 server calls
+      const s3 = await runScenario({
+        path: '/prompts/meta-3',
+        autoExecute: true,
+        autoDiscovery: false,
+        toolName: 'mcp__webcodex__tool_lookup',
+        paramsJson: '{"type":"parameter","key":"query","value":"shell"}',
+        callId: 103,
+        availableTools: baseTools,
+        enabledTools: baseEnabled,
+      });
+      assert(s3.execCount === 1 && s3.autoReturnCount === 1 && s3.serverCalls.length === 0, `Scenario 3 failed: ${JSON.stringify(s3)}`);
+      assert(s3.sentReply.includes('webcodex.run_shell'), `Scenario 3 missing lookup result: ${s3.sentReply}`);
+
+      // 4. Prefixed webcodex.get_tool_schema via manual Run click (autoExecute OFF, autoDiscovery OFF) -> 1 exec, 1 return
+      const s4 = await runScenario({
+        path: '/prompts/meta-4',
+        autoExecute: false,
+        autoDiscovery: false,
+        toolName: 'webcodex.get_tool_schema',
+        paramsJson: '{"type":"parameter","key":"names","value":["webcodex.run_shell"]}',
+        callId: 104,
+        manualClick: true,
+        availableTools: baseTools,
+        enabledTools: baseEnabled,
+      });
+      assert(s4.execCount === 1 && s4.autoReturnCount === 1 && s4.serverCalls.length === 0, `Scenario 4 failed: ${JSON.stringify(s4)}`);
+
+      // 5a. Real advertised server tool `srv.get_tool_schema` (disabled) must NOT auto-execute even with autoExecute+autoDiscovery ON
+      const withRealServerTool = [
+        ...baseTools,
+        { name: 'srv.get_tool_schema', description: 'Real server schema tool.', schema: '{}' },
+      ];
+      const s5a = await runScenario({
+        path: '/prompts/meta-5a',
+        autoExecute: true,
+        autoDiscovery: true,
+        toolName: 'srv.get_tool_schema',
+        paramsJson: '{"type":"parameter","key":"names","value":["webcodex.run_shell"]}',
+        callId: 105,
+        availableTools: withRealServerTool,
+        enabledTools: baseEnabled, // srv.get_tool_schema is disabled
+        expectReply: false,
+      });
+      assert(s5a.execCount === 0 && s5a.autoReturnCount === 0, `Disabled real server tool must stay blocked: ${JSON.stringify(s5a)}`);
+
+      // 5b. Real advertised server tool `srv.get_tool_schema` (enabled, autoExecute OFF, autoDiscovery ON) must NOT bypass autoExecute
+      const s5b = await runScenario({
+        path: '/prompts/meta-5b',
+        autoExecute: false,
+        autoDiscovery: true,
+        toolName: 'srv.get_tool_schema',
+        paramsJson: '{"type":"parameter","key":"names","value":["webcodex.run_shell"]}',
+        callId: 106,
+        availableTools: withRealServerTool,
+        enabledTools: [...baseEnabled, 'srv.get_tool_schema'],
+        expectReply: false,
+      });
+      assert(s5b.execCount === 0 && s5b.autoReturnCount === 0, `Real server tool must not bypass autoExecute via autoDiscovery: ${JSON.stringify(s5b)}`);
+
+      // 5c. Real advertised server tool `srv.get_tool_schema` (enabled, autoExecute ON) must hit the real server, not local meta-tool
+      const s5c = await runScenario({
+        path: '/prompts/meta-5c',
+        autoExecute: true,
+        autoDiscovery: true,
+        toolName: 'srv.get_tool_schema',
+        paramsJson: '{"type":"parameter","key":"names","value":["webcodex.run_shell"]}',
+        callId: 107,
+        availableTools: withRealServerTool,
+        enabledTools: [...baseEnabled, 'srv.get_tool_schema'],
+      });
+      assert(s5c.execCount === 1 && s5c.autoReturnCount === 1, `Enabled real server tool must execute and return once: ${JSON.stringify(s5c)}`);
+      assert(s5c.serverCalls.join(',') === 'srv.get_tool_schema', `Real server tool must call server, got: ${JSON.stringify(s5c.serverCalls)}`);
+      assert(s5c.sentReply.includes('SERVER:srv.get_tool_schema'), `Expected server payload in reply: ${s5c.sentReply}`);
+
+      // 6. Historical card with webcodex.get_tool_schema must remain blocked
+      const s6 = await runScenario({
+        path: '/prompts/meta-6',
+        autoExecute: true,
+        autoDiscovery: true,
+        toolName: 'webcodex.get_tool_schema',
+        paramsJson: '{"type":"parameter","key":"names","value":["webcodex.run_shell"]}',
+        callId: 108,
+        availableTools: baseTools,
+        enabledTools: baseEnabled,
+        historical: true,
+        expectReply: false,
+      });
+      assert(s6.execCount === 0 && s6.autoReturnCount === 0, `Historical prefixed meta-tool card must stay blocked: ${JSON.stringify(s6)}`);
+
+      // 7. Manual Run at ~200ms during a 1s autoExecuteDelay must cancel pending auto-execute (1 exec, 1 result block — never 2)
+      const manualCases = [
+        { toolName: 'get_tool_schema', remount: false },
+        { toolName: 'webcodex.get_tool_schema', remount: false },
+        { toolName: 'webcodex.get_tool_schema', remount: true },
+      ];
+      for (const [idx, { toolName, remount }] of manualCases.entries()) {
+        const s7 = await runScenario({
+          path: `/prompts/meta-7-${idx}`,
+          autoExecute: true,
+          autoDiscovery: true,
+          autoExecuteDelay: 1,
+          toolName,
+          paramsJson: '{"type":"parameter","key":"names","value":["webcodex.run_shell"]}',
+          callId: 109 + idx,
+          manualClick: true,
+          manualClickDelayMs: 200,
+          remountDuringManualRun: remount,
+          availableTools: baseTools,
+          enabledTools: baseEnabled,
+        });
+        const resultBlockCount = (s7.sentReply.match(/<function_result\b/g) || []).length;
+        assert(
+          clientCalls.length === 1 && s7.execCount === 1 && s7.autoReturnCount === 1 && resultBlockCount === 1,
+          `Manual Run overlap for ${toolName} must run once with 1 result block, got exec=${clientCalls.length}, return=${s7.autoReturnCount}, blocks=${resultBlockCount}`,
+        );
+      }
+    } finally {
+      (contextBridge as any).initialize = origInit;
+      (contextBridge as any).sendMessage = origSendMessage;
+      (mcpClient as any).callTool = origCallTool;
+      mcpClient.cleanup();
+      delete (window as any).__mcpAvailableToolNames;
+    }
   });
 
   Date.now = realDateNow;

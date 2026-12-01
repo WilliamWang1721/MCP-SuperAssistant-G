@@ -130,7 +130,7 @@ export const updateHistoryPanel = (
     const provenance = getAistudioProvenance(fnBlock);
     const invocationId = isAistudioHost() ? createAistudioInvocationId('manual') : null;
     if (provenance && invocationId) {
-      registerAistudioInvocation(provenance, executionData.callId, invocationId);
+      registerAistudioInvocation(provenance, executionData.callId, invocationId, 'manual');
     }
 
     // Create results panel if it doesn't exist

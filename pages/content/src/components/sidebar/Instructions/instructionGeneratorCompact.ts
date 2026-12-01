@@ -334,29 +334,16 @@ ${index}
 `;
 };
 
-/**
- * Ultra-compact mid-conversation reminder to prevent rule/format drift in long chats.
- */
-export const generateInstructionReminder = (tools: CompactToolInput[], useRtkWithWebCodex?: boolean): string => {
-  if (!tools || tools.length === 0) return '';
-  const { core, deferredGroups } = partitionToolsForCompactIndex(tools);
-  const coreNames = core.map(t => t.name).join(', ');
-  const deferredCount = deferredGroups.reduce((sum, g) => sum + g.names.length, 0);
-  const wcFiles = resolveWebCodexFileTools(tools);
-  const isGemini = getCurrentHost().includes('gemini');
-  const wcEditHint = wcFiles?.editProjectFiles
-    ? wcFiles.runShell
-      ? `\nWebCodex edits: skip ${wcFiles.editProjectFiles} for multiline/quote-heavy edits or errors; use ${wcFiles.runShell} with a short ${isGemini ? 'python -c ' : ''}script.`
-      : `\nWebCodex edits: skip ${wcFiles.editProjectFiles} for multiline/quote-heavy edits or errors; stop and report.`
-    : '';
-  const wcRtk = useRtkWithWebCodex ? resolveWebCodexRtkTools(tools) : null;
-  const rtkHint = wcRtk
-    ? wcRtk.runShell
-      ? `\nRTK: prefix verbose ${wcRtk.runShell} reads/tests/builds with "rtk" (git/rg/find or rtk test/err <cmd>; avoid rtk tree/grep); never wrap edits or scripts.`
-      : `\nRTK: for long human-readable ${wcRtk.runProcess} output, use executable "rtk" with original args.`
-    : '';
-  const moreHint = deferredCount > 0 ? ` (+${deferredCount} more via tool_lookup)` : '';
+const REMINDER_BUDGET_NO_RTK = 760;
+const REMINDER_BUDGET_WITH_RTK = 850;
 
+const formatReminderBody = (coreList: string[], deferredCount: number, wcHint: string, rtkHint: string): string => {
+  const coreNames = coreList.join(', ');
+  const moreHint = deferredCount > 0 ? ` (+${deferredCount} more via tool_lookup)` : '';
+  const summaryLine =
+    coreList.length > 0
+      ? `Core: ${coreNames}${moreHint}. Bare tool_lookup/get_tool_schema for other tools/optional params.`
+      : `Tools: ${deferredCount} available via tool_lookup. Bare tool_lookup/get_tool_schema for tools/optional params.`;
   return `[MCP SuperAssistant reminder]
 Emit raw \`\`\`jsonl call(s) (no Python/tool_code), incrementing call_id, then STOP for <function_result> (never fabricate):
 \`\`\`jsonl
@@ -364,7 +351,80 @@ Emit raw \`\`\`jsonl call(s) (no Python/tool_code), incrementing call_id, then S
 {"type": "parameter", "key": "PARAM", "value": "VALUE"}
 {"type": "function_call_end", "call_id": 1}
 \`\`\`
-Core: ${coreNames}${moreHint}. Use tool_lookup / get_tool_schema for other tools or schemas.${wcEditHint}${rtkHint}`;
+${summaryLine}${wcHint}${rtkHint}`;
+};
+
+/**
+ * Ultra-compact mid-conversation reminder to prevent rule/format drift in long chats.
+ */
+export const generateInstructionReminder = (tools: CompactToolInput[], useRtkWithWebCodex?: boolean): string => {
+  if (!tools || tools.length === 0) return '';
+  const { core, deferredGroups } = partitionToolsForCompactIndex(tools);
+  const coreList = core.map(t => t.name);
+  const deferredCount = deferredGroups.reduce((sum, g) => sum + g.names.length, 0);
+  const wcFiles = resolveWebCodexFileTools(tools);
+
+  let wcHintFull = '';
+  let wcHintCompact = '';
+  if (wcFiles?.editProjectFiles) {
+    if (wcFiles.runScript && wcFiles.runShell) {
+      wcHintFull = `\nWebCodex edits: skip ${wcFiles.editProjectFiles} on complex/errors; ${wcFiles.runScript} (large/nested-quote) or ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...').`;
+      wcHintCompact = `\nEdits: skip ${wcFiles.editProjectFiles} on complex/errors; ${wcFiles.runScript} (large/nested-quote) or ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...').`;
+    } else if (wcFiles.runShell) {
+      wcHintFull = `\nWebCodex edits: skip ${wcFiles.editProjectFiles} on complex/errors; ${wcFiles.runShell} (shell:"bash"+<<'EOF' or default PowerShell multiline here-string; no long/quoted cmd).`;
+      wcHintCompact = `\nEdits: skip ${wcFiles.editProjectFiles} on complex/errors; ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...'; no long/quoted cmd).`;
+    } else if (wcFiles.runScript) {
+      wcHintFull = `\nWebCodex edits: skip ${wcFiles.editProjectFiles} on complex/errors; use ${wcFiles.runScript}.`;
+      wcHintCompact = `\nEdits: skip ${wcFiles.editProjectFiles} on complex/errors; use ${wcFiles.runScript}.`;
+    } else {
+      wcHintFull = `\nWebCodex edits: skip ${wcFiles.editProjectFiles} on complex/errors; stop and report.`;
+      wcHintCompact = `\nEdits: skip ${wcFiles.editProjectFiles} on complex/errors; stop.`;
+    }
+  } else if (wcFiles?.runScript && wcFiles.runShell) {
+    wcHintFull = `\nWebCodex scripts: ${wcFiles.runScript} (large/nested-quote) or ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...').`;
+    wcHintCompact = `\nScripts: ${wcFiles.runScript} (large/nested-quote) or ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...').`;
+  } else if (wcFiles?.runShell) {
+    wcHintFull = `\nWebCodex scripts: ${wcFiles.runShell} (shell:"bash"+<<'EOF' or default PowerShell multiline here-string; no long/quoted cmd).`;
+    wcHintCompact = `\nScripts: ${wcFiles.runShell} (shell:"bash"+<<'EOF'/r'...'; no long/quoted cmd).`;
+  } else if (wcFiles?.runScript) {
+    wcHintFull = `\nWebCodex scripts: use ${wcFiles.runScript} (raw r'...' for backslashes).`;
+    wcHintCompact = `\nScripts: ${wcFiles.runScript} (r'...' for backslashes).`;
+  }
+
+  const wcRtk = useRtkWithWebCodex ? resolveWebCodexRtkTools(tools) : null;
+  let rtkHintFull = '';
+  let rtkHintCompact = '';
+  if (wcRtk?.runShell) {
+    rtkHintFull = `\nRTK: prefix verbose ${wcRtk.runShell} reads/tests with "rtk" (git/rg/find/tsc, rtk test; skip tree/grep & slow builds); never wrap edits or scripts.`;
+    rtkHintCompact = `\nRTK: prefix ${wcRtk.runShell} reads/tests (git/rg/find/tsc, rtk test; skip tree/grep & slow builds); never wrap edits or scripts.`;
+  } else if (wcRtk?.runProcess) {
+    rtkHintFull = `\nRTK: for long human-readable ${wcRtk.runProcess} output, use executable "rtk" with original args (skip slow builds/scripts).`;
+    rtkHintCompact = `\nRTK: ${wcRtk.runProcess} long reads: executable "rtk" + args (skip slow builds/scripts).`;
+  }
+
+  const maxChars = rtkHintFull ? REMINDER_BUDGET_WITH_RTK : REMINDER_BUDGET_NO_RTK;
+  const full = formatReminderBody(coreList, deferredCount, wcHintFull, rtkHintFull);
+  if (full.length < maxChars) return full;
+
+  const compact = formatReminderBody(coreList, deferredCount, wcHintCompact, rtkHintCompact);
+  if (compact.length < maxChars) return compact;
+
+  // Enforce hard budget for long namespaces or unusually long tool names by folding core
+  // names into the deferred count (all the way to 0 if needed), then dropping optional hints
+  // rather than ever slicing mid-token or exceeding maxChars.
+  const trimmedCore = [...coreList];
+  let foldedCount = deferredCount;
+  while (trimmedCore.length > 0) {
+    trimmedCore.pop();
+    foldedCount++;
+    const candidate = formatReminderBody(trimmedCore, foldedCount, wcHintCompact, rtkHintCompact);
+    if (candidate.length < maxChars) return candidate;
+  }
+
+  const withoutWc = formatReminderBody([], foldedCount, '', rtkHintCompact);
+  if (withoutWc.length < maxChars) return withoutWc;
+
+  return formatReminderBody([], foldedCount, '', '');
 };
 
 export const generateInstructionsCompact = (
@@ -398,18 +458,21 @@ export const generateInstructionsCompact = (
     site += chatgptInstructions;
   }
 
+  const schemaExample =
+    core.find(t => /(?:^|\.|__)run_shell$/.test(t.name))?.name ?? core[0]?.name ?? tools[0]?.name ?? 'TOOL_NAME';
+
   const mechanics = `HOW TO CALL
 - Emit a \`\`\`jsonl block as plain text, then STOP for <function_result> (never fabricate or use Python/tool_code).
 - Independent calls share one message (incrementing call_id from 1); dependent calls wait for the next message.
-- Call only listed or tool_lookup tools (plus get_tool_schema / tool_lookup). Pass required params verbatim; ask if missing. Describe actions, not tool names.
+- Call only listed or tool_lookup tools (plus bare get_tool_schema / tool_lookup). Pass required params verbatim; ask if missing. Describe actions, not tool names.
 
 ${CALL_FORMAT}
 
 TOOL INDEX (core + on-demand)
 ${index}
 
-DISCOVERY
-- Call core tools directly; never call get_tool_schema for listed core tools unless a call fails—use it only for unlisted/deferred tools.
+DISCOVERY (bare names only—no server prefix)
+- Call core tools directly when shown params suffice; omit optional params you don't need (e.g. purpose), or call get_tool_schema(names: ["${schemaExample}"]) first for unlisted optional params or deferred tools.
 - tool_lookup(query: "keyword" | "").`;
 
   const rtkSection = useRtkWithWebCodex ? buildRtkInstructions(tools) : '';

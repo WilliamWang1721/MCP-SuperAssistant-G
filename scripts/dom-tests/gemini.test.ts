@@ -23,6 +23,8 @@ import { useAdapterStore } from '@src/stores/adapter.store';
 import { generateInstructionReminder } from '@src/components/sidebar/Instructions/instructionGeneratorCompact';
 import { renderFunctionCall, renderedFunctionBlocks, processedElements, performanceCleanup } from '@src/render_prescript/src/renderer/functionBlock';
 import { renderFunctionResult } from '@src/render_prescript/src/renderer/functionResult';
+import { forceThemeRedetection } from '@src/render_prescript/src/utils/themeDetector';
+import { styles as functionBlockStyles } from '@src/render_prescript/src/renderer/styles';
 import { initializeGeminiTurnGate, notifyGeminiSubmission, resetGeminiTurnGateForTests } from '@src/render_prescript/src/provenance/geminiTurnGate';
 import { getPreviousExecution } from '@src/render_prescript/src/mcpexecute/storage';
 
@@ -40,6 +42,36 @@ const assert = (cond: unknown, msg: string): void => {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);
 };
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+// --- Theme contrast helpers -------------------------------------------------
+const ensureCardStyles = (): void => {
+  if (document.getElementById('mcp-test-card-styles')) return;
+  const style = document.createElement('style');
+  style.id = 'mcp-test-card-styles';
+  style.textContent = functionBlockStyles;
+  document.head.appendChild(style);
+};
+
+const brightnessOf = (color: string): number => {
+  const match = color.match(/rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/i);
+  if (!match) throw new Error(`Unparseable color: ${color}`);
+  return (Number(match[1]) * 299 + Number(match[2]) * 587 + Number(match[3]) * 114) / 1000;
+};
+
+const setPageBackground = (background: string, textColor: string): void => {
+  document.documentElement.style.background = background;
+  document.body.style.background = background;
+  document.body.style.color = textColor;
+  forceThemeRedetection();
+};
+
+const resetPageBackground = (): void => {
+  document.documentElement.style.background = '';
+  document.body.style.background = '';
+  document.body.style.color = '';
+  forceThemeRedetection();
+};
+
 
 function mountGeminiDom(sendLabel = 'Send message') {
   document.body.innerHTML = '';
@@ -2337,6 +2369,400 @@ async function main() {
     }
   });
 
+
+  // Test 23: Light page + dark code-block container must theme the function card dark
+  await runTest('Light page with dark code-block container renders function card theme-dark with readable contrast', async () => {
+    document.body.innerHTML = '';
+    ensureCardStyles();
+    setPageBackground('rgb(255, 255, 255)', 'rgb(32, 33, 36)');
+
+    try {
+      const codeBlock = document.createElement('div');
+      codeBlock.className = 'code-block';
+      codeBlock.style.background = 'rgb(30, 31, 32)';
+      codeBlock.style.color = 'rgb(232, 234, 237)';
+      const pre = makeJsonlPre('theme-dark-container-1', 'webcodex.run_process', 71, 'echo theme');
+      codeBlock.appendChild(pre);
+      document.body.appendChild(codeBlock);
+
+      assert(renderFunctionCall(pre, { current: false }) === true, 'Dark-container card must render');
+
+      const card = document.querySelector<HTMLElement>('.function-block[data-block-id="theme-dark-container-1"]');
+      assert(card !== null, 'Dark-container card must exist');
+      assert(card!.classList.contains('theme-dark'), `Card on dark code block must be theme-dark, got ${card!.className}`);
+      assert(card!.getAttribute('data-theme') === 'dark', 'data-theme must be dark');
+
+      const nameText = card!.querySelector<HTMLElement>('.function-name-text');
+      assert(nameText !== null, 'Function name must render');
+      assert(
+        brightnessOf(getComputedStyle(nameText!).color) > 180,
+        `Function name must be light on dark surface, got ${getComputedStyle(nameText!).color}`,
+      );
+
+      const runButton = card!.querySelector<HTMLElement>('.execute-button');
+      assert(runButton !== null, 'Run button must render');
+      const buttonBg = brightnessOf(getComputedStyle(runButton!).backgroundColor);
+      const buttonText = brightnessOf(getComputedStyle(runButton!).color);
+      assert(buttonBg > 200, `Run button must have a light fill on dark surface, got brightness ${buttonBg}`);
+      assert(buttonText < 80, `Run button label must be dark on its light fill, got brightness ${buttonText}`);
+
+      // Execute once so the result summary (结果 · N字符 · t) renders and inherits the card theme.
+      (window as any).__mcpAutomationState = {
+        autoExecute: false,
+        autoInsert: false,
+        autoSubmit: false,
+        autoDiscovery: false,
+      };
+      (window as any).mcpClient = { isReady: () => true, callTool: async () => 'ok' };
+      card!.querySelector<HTMLButtonElement>('.execute-button')!.click();
+      await sleep(120);
+
+      const resultMeta = card!.querySelector<HTMLElement>('.result-meta');
+      assert(resultMeta !== null, 'Result summary must render after execution');
+      assert(
+        brightnessOf(getComputedStyle(resultMeta!).color) > 150,
+        `Result summary must stay readable on dark surface, got ${getComputedStyle(resultMeta!).color}`,
+      );
+    } finally {
+      resetPageBackground();
+      delete (window as any).mcpClient;
+      delete (window as any).__mcpAutomationState;
+    }
+  });
+
+  // Test 24: Light page + light user bubble must keep Tool result / MCP Reminder cards light-themed
+  await runTest('Light page user bubble renders Tool result and MCP Reminder theme-light with dark text', async () => {
+    document.body.innerHTML = '';
+    ensureCardStyles();
+    setPageBackground('rgb(255, 255, 255)', 'rgb(32, 33, 36)');
+
+    try {
+      const bubble = document.createElement('user-query');
+      bubble.style.background = 'rgb(240, 244, 249)';
+
+      const toolResult = document.createElement('div');
+      toolResult.className = 'query-content';
+      toolResult.textContent = '<function_result call_id="7">tool output</function_result>';
+      const reminder = document.createElement('div');
+      reminder.className = 'query-content';
+      reminder.textContent = '[MCP SuperAssistant reminder]\nEmit raw calls.';
+      bubble.append(toolResult, reminder);
+      document.body.appendChild(bubble);
+
+      assert(renderFunctionResult(toolResult, { current: false }) === true, 'Tool result must render');
+      const resultCard = bubble.querySelector<HTMLElement>('.function-result-container');
+      assert(resultCard !== null, 'Tool result card must exist');
+      assert(
+        resultCard!.classList.contains('theme-light'),
+        `Tool result on light bubble must stay theme-light, got ${resultCard!.className}`,
+      );
+      assert(
+        brightnessOf(getComputedStyle(resultCard!).color) < 120,
+        `Tool result text must be dark on light bubble, got ${getComputedStyle(resultCard!).color}`,
+      );
+
+      assert(renderFunctionResult(reminder, { current: false }) === true, 'MCP Reminder must render');
+      const reminderCard = bubble.querySelector<HTMLElement>('.system-message-container');
+      assert(reminderCard !== null, 'MCP Reminder card must exist');
+      assert(
+        reminderCard!.classList.contains('theme-light'),
+        `MCP Reminder on light bubble must stay theme-light, got ${reminderCard!.className}`,
+      );
+      assert(
+        brightnessOf(getComputedStyle(reminderCard!).color) < 120,
+        `MCP Reminder text must be dark on light bubble, got ${getComputedStyle(reminderCard!).color}`,
+      );
+
+      // Transparent user bubble over the white document body also resolves light.
+      const transparentHost = document.createElement('div');
+      transparentHost.className = 'query-content';
+      transparentHost.textContent = '<function_result call_id="8">second output</function_result>';
+      document.body.appendChild(transparentHost);
+      assert(renderFunctionResult(transparentHost, { current: false }) === true, 'Transparent-host result must render');
+      const transparentCard = transparentHost.querySelector<HTMLElement>('.function-result-container');
+      assert(
+        transparentCard !== null && transparentCard.classList.contains('theme-light'),
+        `Result over transparent bubble/white body must be theme-light, got ${transparentCard?.className}`,
+      );
+    } finally {
+      resetPageBackground();
+    }
+  });
+
+  // Test 25: Dark document body keeps cards dark, with or without a dark local container
+  await runTest('Dark document body renders cards theme-dark', async () => {
+    document.body.innerHTML = '';
+    ensureCardStyles();
+    setPageBackground('rgb(19, 19, 20)', 'rgb(232, 234, 237)');
+
+    try {
+      const response = document.createElement('model-response');
+      const pre = makeJsonlPre('theme-dark-page-1', 'run_shell', 72, 'echo dark page');
+      response.appendChild(pre);
+      document.body.appendChild(response);
+
+      assert(renderFunctionCall(pre, { current: false }) === true, 'Dark-page card must render');
+      const card = document.querySelector<HTMLElement>('.function-block[data-block-id="theme-dark-page-1"]');
+      assert(card !== null, 'Dark-page card must exist');
+      assert(card!.classList.contains('theme-dark'), `Dark page card must be theme-dark, got ${card!.className}`);
+      assert(
+        brightnessOf(getComputedStyle(card!.querySelector('.function-name-text')!).color) > 180,
+        'Dark page card text must be light',
+      );
+    } finally {
+      resetPageBackground();
+    }
+  });
+
+  // Test 26: Dynamic theme changes re-resolve every card against its current surface
+  await runTest('Dynamic theme toggles update tool, Tool result and MCP Reminder cards without losing dark-container contrast', async () => {
+    document.body.innerHTML = '';
+    ensureCardStyles();
+    setPageBackground('rgb(255, 255, 255)', 'rgb(32, 33, 36)');
+    const previousTheme = document.body.getAttribute('data-theme');
+    document.body.setAttribute('data-theme', 'light');
+
+    try {
+      const codeBlock = document.createElement('div');
+      codeBlock.className = 'code-block';
+      codeBlock.style.background = 'rgb(30, 31, 32)';
+      const pre = makeJsonlPre('theme-dynamic-1', 'run_shell', 73, 'echo toggle');
+      codeBlock.appendChild(pre);
+      document.body.appendChild(codeBlock);
+
+      const bubble = document.createElement('user-query');
+      bubble.style.background = 'rgb(240, 244, 249)';
+      const toolResult = document.createElement('div');
+      toolResult.textContent = '<function_result call_id="9">stored output</function_result>';
+      const reminder = document.createElement('div');
+      reminder.textContent = '[MCP SuperAssistant reminder]\nEmit raw calls.';
+      bubble.append(toolResult, reminder);
+      document.body.appendChild(bubble);
+
+      assert(renderFunctionCall(pre, { current: false }) === true, 'Dynamic card must render');
+      assert(renderFunctionResult(toolResult, { current: false }) === true, 'Dynamic Tool result must render');
+      assert(renderFunctionResult(reminder, { current: false }) === true, 'Dynamic MCP Reminder must render');
+
+      const card = document.querySelector<HTMLElement>('.function-block[data-block-id="theme-dynamic-1"]');
+      const resultCard = bubble.querySelector<HTMLElement>('.function-result-container');
+      const reminderCard = bubble.querySelector<HTMLElement>('.system-message-container');
+      assert(card !== null, 'Dynamic card must exist');
+      assert(resultCard !== null && reminderCard !== null, 'Dynamic result/reminder cards must exist');
+
+      const expectTheme = async (toolTheme: string, messageTheme: string) => {
+        const cards = [card!, resultCard!, reminderCard!];
+        const expected = [toolTheme, messageTheme, messageTheme].join(',');
+        const actual = () => cards.map(element => element.dataset.theme).join(',');
+        const deadline = performance.now() + 2000;
+        while (actual() !== expected && performance.now() < deadline) await sleep(40);
+        assert(actual() === expected, `Expected tool/result/reminder themes ${expected}, got ${actual()}`);
+      };
+
+      await expectTheme('dark', 'light');
+
+      // Change the host theme and let the production observer update the mounted cards.
+      document.body.setAttribute('data-theme', 'dark');
+      document.body.style.background = 'rgb(19, 19, 20)';
+      document.body.style.color = 'rgb(232, 234, 237)';
+      bubble.style.background = 'rgb(40, 42, 45)';
+      await expectTheme('dark', 'dark');
+
+      // Page back to light: container light for the call card, bubble light for the folded cards.
+      document.body.setAttribute('data-theme', 'light');
+      document.body.style.background = 'rgb(255, 255, 255)';
+      document.body.style.color = 'rgb(32, 33, 36)';
+      codeBlock.style.background = 'rgb(245, 246, 248)';
+      bubble.style.background = 'rgb(240, 244, 249)';
+      await expectTheme('light', 'light');
+
+      // The bubble stays light while the page and code container switch to dark.
+      document.body.setAttribute('data-theme', 'dark');
+      document.body.style.background = 'rgb(19, 19, 20)';
+      document.body.style.color = 'rgb(232, 234, 237)';
+      codeBlock.style.background = 'rgb(30, 31, 32)';
+      await expectTheme('dark', 'light');
+    } finally {
+      if (previousTheme === null) document.body.removeAttribute('data-theme');
+      else document.body.setAttribute('data-theme', previousTheme);
+      resetPageBackground();
+    }
+  });
+
+  // Test 27: The card follows its mount parent, not the hidden <pre>'s own background
+  await runTest('Card theme resolves from mount parent instead of hidden pre background', async () => {
+    document.body.innerHTML = '';
+    ensureCardStyles();
+    setPageBackground('rgb(255, 255, 255)', 'rgb(32, 33, 36)');
+
+    try {
+      const lightHost = document.createElement('div');
+      lightHost.className = 'model-response-segment';
+      const darkPre = makeJsonlPre('mount-surface-light-1', 'run_shell', 74, 'echo light parent');
+      darkPre.style.background = 'rgb(30, 31, 32)';
+      lightHost.appendChild(darkPre);
+      document.body.appendChild(lightHost);
+
+      assert(renderFunctionCall(darkPre, { current: false }) === true, 'Light-parent card must render');
+      const lightCard = document.querySelector<HTMLElement>('.function-block[data-block-id="mount-surface-light-1"]');
+      assert(lightCard !== null, 'Light-parent card must exist');
+      assert(
+        lightCard!.classList.contains('theme-light'),
+        `Dark <pre> in a light parent must mount theme-light, got ${lightCard!.className}`,
+      );
+      assert(
+        brightnessOf(getComputedStyle(lightCard!.querySelector('.function-name-text')!).color) < 120,
+        `Light-parent card text must be dark, got ${getComputedStyle(lightCard!.querySelector('.function-name-text')!).color}`,
+      );
+
+      const darkHost = document.createElement('div');
+      darkHost.style.background = 'rgb(30, 31, 32)';
+      const lightPre = makeJsonlPre('mount-surface-dark-1', 'run_shell', 75, 'echo dark parent');
+      lightPre.style.background = 'rgb(255, 255, 255)';
+      darkHost.appendChild(lightPre);
+      document.body.appendChild(darkHost);
+
+      assert(renderFunctionCall(lightPre, { current: false }) === true, 'Dark-parent card must render');
+      const darkCard = document.querySelector<HTMLElement>('.function-block[data-block-id="mount-surface-dark-1"]');
+      assert(darkCard !== null, 'Dark-parent card must exist');
+      assert(
+        darkCard!.classList.contains('theme-dark'),
+        `Light <pre> in a dark parent must mount theme-dark, got ${darkCard!.className}`,
+      );
+      assert(
+        brightnessOf(getComputedStyle(darkCard!.querySelector('.function-name-text')!).color) > 180,
+        'Dark-parent card text must be light',
+      );
+    } finally {
+      resetPageBackground();
+    }
+  });
+
+  // Test 28: CSS Color 4 ancestor backgrounds (color(srgb ...) / color-mix) resolve correctly
+  await runTest('color(srgb) and color-mix ancestor backgrounds resolve to the right card theme', async () => {
+    document.body.innerHTML = '';
+    ensureCardStyles();
+    setPageBackground('rgb(255, 255, 255)', 'rgb(32, 33, 36)');
+
+    try {
+      const srgbHost = document.createElement('div');
+      srgbHost.className = 'code-block';
+      srgbHost.style.background = 'color(srgb 0.12 0.12 0.125)';
+      const srgbPre = makeJsonlPre('srgb-theme-1', 'run_shell', 76, 'echo srgb');
+      srgbHost.appendChild(srgbPre);
+      document.body.appendChild(srgbHost);
+
+      assert(getComputedStyle(srgbHost).backgroundColor.startsWith('color(srgb'), `Chrome must serialize as color(srgb ...), got ${getComputedStyle(srgbHost).backgroundColor}`);
+      assert(renderFunctionCall(srgbPre, { current: false }) === true, 'color(srgb) card must render');
+      const srgbCard = document.querySelector<HTMLElement>('.function-block[data-block-id="srgb-theme-1"]');
+      assert(srgbCard !== null && srgbCard.classList.contains('theme-dark'), `color(srgb) dark host must be theme-dark, got ${srgbCard?.className}`);
+      assert(
+        brightnessOf(getComputedStyle(srgbCard!.querySelector('.function-name-text')!).color) > 180,
+        'color(srgb) dark host text must be light',
+      );
+
+      const mixHost = document.createElement('div');
+      mixHost.className = 'code-block';
+      mixHost.style.background = 'color-mix(in srgb, rgb(245, 246, 248) 100%, rgb(245, 246, 248))';
+      const mixPre = makeJsonlPre('mix-theme-1', 'run_shell', 77, 'echo mix');
+      mixHost.appendChild(mixPre);
+      document.body.appendChild(mixHost);
+
+      assert(renderFunctionCall(mixPre, { current: false }) === true, 'color-mix card must render');
+      const mixCard = document.querySelector<HTMLElement>('.function-block[data-block-id="mix-theme-1"]');
+      assert(mixCard !== null && mixCard.classList.contains('theme-light'), `color-mix light host must be theme-light, got ${mixCard?.className}`);
+      assert(
+        brightnessOf(getComputedStyle(mixCard!.querySelector('.function-name-text')!).color) < 120,
+        'color-mix light host text must be dark',
+      );
+
+      // Light color(srgb ...) local surface on a dark page must win over the dark body.
+      setPageBackground('rgb(19, 19, 20)', 'rgb(232, 234, 237)');
+      const lightHost = document.createElement('div');
+      lightHost.className = 'code-block';
+      lightHost.style.background = 'color(srgb 0.96 0.96 0.97)';
+      const lightPre = makeJsonlPre('srgb-light-1', 'run_shell', 78, 'echo srgb light');
+      lightHost.appendChild(lightPre);
+      document.body.appendChild(lightHost);
+
+      assert(renderFunctionCall(lightPre, { current: false }) === true, 'Light color(srgb) card must render');
+      const lightCard = document.querySelector<HTMLElement>('.function-block[data-block-id="srgb-light-1"]');
+      assert(lightCard !== null && lightCard.classList.contains('theme-light'), `Light color(srgb) host must be theme-light, got ${lightCard?.className}`);
+      assert(
+        brightnessOf(getComputedStyle(lightCard!.querySelector('.function-name-text')!).color) < 120,
+        'Light color(srgb) host text must be dark',
+      );
+    } finally {
+      resetPageBackground();
+    }
+  });
+
+  // Test 29: Gemini Disable All blocks discovery meta-tools (both bare and prefixed) from auto-executing or sending empty replies
+  await runTest('Gemini Disable All blocks bare and prefixed discovery meta-tools from auto-executing or auto-sending', async () => {
+    window.__setMockPath('/app/gemini-disable-all');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: {
+        ...state.preferences,
+        autoExecute: false,
+        autoDiscovery: true,
+        autoInsert: true,
+        autoSubmit: true,
+        autoExecuteDelay: 0,
+        autoInsertDelay: 0,
+        autoSubmitDelay: 0,
+      },
+    }));
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.list_projects', description: 'List projects', schema: '{}' }],
+      enabledTools: new Set(), // Disable All
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+
+    let execCount = 0;
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async () => {
+        execCount++;
+        return 'No tools match "projects".';
+      },
+    };
+
+    try {
+      // Arm a live Gemini turn so turn-gate allows current-turn cards; Disable All must still block discovery.
+      notifyGeminiSubmission();
+      const response = document.createElement('model-response');
+      const preBare = document.createElement('pre');
+      preBare.setAttribute('data-block-id', 'gemini-disable-bare-1');
+      preBare.textContent = [
+        '{"type":"function_call_start","name":"tool_lookup","call_id":81}',
+        '{"type":"parameter","key":"query","value":"projects"}',
+        '{"type":"function_call_end","call_id":81}',
+      ].join('\n');
+      const prePrefixed = document.createElement('pre');
+      prePrefixed.setAttribute('data-block-id', 'gemini-disable-prefixed-1');
+      prePrefixed.textContent = [
+        '{"type":"function_call_start","name":"webcodex.tool_lookup","call_id":82}',
+        '{"type":"parameter","key":"query","value":"projects"}',
+        '{"type":"function_call_end","call_id":82}',
+      ].join('\n');
+      response.append(preBare, prePrefixed);
+      document.body.appendChild(response);
+
+      assert(renderFunctionCall(preBare, { current: false }) === true, 'Bare tool_lookup card must render');
+      assert(renderFunctionCall(prePrefixed, { current: false }) === true, 'Prefixed webcodex.tool_lookup card must render');
+
+      await sleep(1100);
+      assert(execCount === 0, `Disable All on Gemini must prevent discovery auto-execution, got ${execCount}`);
+      assert(page.sentMessages.length === 0, `Disable All on Gemini must not auto-send discovery output, got ${page.sentMessages.length}`);
+    } finally {
+      delete (window as any).mcpClient;
+      delete (window as any).__mcpAvailableToolNames;
+    }
+  });
 
   window.__testResults = results;
   window.__testsDone = true;

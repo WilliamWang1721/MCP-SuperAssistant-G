@@ -32,4 +32,4 @@ Example of a properly formatted tool call for Gemini:
 
 // Minimal Gemini-specific note for compact mode (avoids duplicating call format/rules)
 export const geminiCompactInstructions =
-  "Gemini note: Never use Python/tool_code/print(...) to call tools; emit raw ```jsonl. For complex shell scripts, prefer python -c over long $-heavy PowerShell one-liners.";
+  "Gemini note: Never use Python/tool_code/print(...) to call tools; emit raw ```jsonl. Avoid long/nested-quote inline commands (especially on Windows); use heredoc/stdin or small edits.";

@@ -23,6 +23,7 @@
  */
 
 import { createLogger } from '@extension/shared/lib/logger';
+import { getKnownAdvertisedToolNames, isLocalMetaTool } from '../utils/metaToolNames';
 import { isAistudioAppsRoute, isAistudioRawHost } from './aistudioAppsTurnGate';
 import {
   noteSubmissionGesture,
@@ -1015,6 +1016,7 @@ export const registerAistudioInvocation = (
   provenance: AistudioProvenance | null | undefined,
   callId: string | null | undefined,
   invocationId: string | null | undefined,
+  kind: 'automatic' | 'manual' = 'automatic',
 ): boolean => {
   if (!isAistudioHost()) return true;
   if (!provenance || !callId || !invocationId) return false;
@@ -1022,12 +1024,20 @@ export const registerAistudioInvocation = (
   if (invocationRecords.has(invocationId)) return false;
 
   pruneInvocationRecords();
+  const logicalKey = logicalInvocationKey(provenance, callId);
+  const createdAt = Date.now();
+  if (kind === 'manual') {
+    // A manual Run takes over this call, including queued clicks and later DOM remounts.
+    autoClaims.set(logicalKey, { invocationId, logicalKey, createdAt });
+  } else if (autoClaims.get(logicalKey)?.invocationId !== invocationId) {
+    return false;
+  }
   invocationRecords.set(invocationId, {
     invocationId,
-    logicalKey: logicalInvocationKey(provenance, callId),
+    logicalKey,
     provenance: { ...provenance },
     conversationAliases: new Set([provenance.conversation, currentConversation()]),
-    createdAt: Date.now(),
+    createdAt,
     delivered: false,
     cancelled: false,
   });
@@ -1099,8 +1109,10 @@ export const isAistudioAutomaticActionEnabled = (functionName: string): boolean 
   const enabled = (window as any).__mcpToolEnablement as string[] | undefined;
   if (!Array.isArray(enabled)) return false;
 
-  const isMeta = functionName === 'get_tool_schema' || functionName === 'tool_lookup';
-  const settingOn = isMeta ? state?.autoDiscovery === true : state?.autoExecute === true;
+  const isMeta = isLocalMetaTool(functionName, getKnownAdvertisedToolNames(enabled));
+  const settingOn = isMeta
+    ? state?.autoDiscovery === true || state?.autoExecute === true
+    : state?.autoExecute === true;
   if (!settingOn) return false;
 
   // Discovery is internal, so it needs at least one tool still enabled after Disable All.

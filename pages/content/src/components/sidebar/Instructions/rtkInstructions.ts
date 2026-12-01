@@ -109,15 +109,15 @@ export const buildRtkInstructions = (tools: AdvertisedTool[] | undefined): strin
   if (names.runShell) {
     const shellSetup = names.listProjects ? ` First: discover project via \`${names.listProjects}\`.` : '';
     return `RTK OUTPUT COMPRESSION (WebCodex \`${names.runShell}\`)
-- Always prefix verbose read-only/build/test CLI commands with \`rtk\`: \`rtk git\` (\`status\`/\`diff\`/\`log\`), \`rtk rg\`, \`rtk find "*" <dir>\`, \`rtk tsc\`/\`pytest\`/\`cargo\`/\`docker\`, and wrap custom test/build scripts (like \`pnpm\`/\`npm\` scripts) with \`rtk test <cmd>\` or \`rtk err <cmd>\` (on macOS/Linux \`rtk ls\` also works; avoid \`rtk tree\`/\`grep\`, and on Windows also avoid \`rtk ls\` and PowerShell \`Get-ChildItem\`/\`Select-String\`).${shellSetup}
-- NEVER wrap file edits, \`python -c\`, heredocs, redirects, pipes, short commands, \`--json\`/\`--porcelain\`, or full/audit logs in \`rtk\` (run raw; re-run raw if RTK omits needed detail). Windows pip: \`rtk python -m pip\`.
+- Always prefix verbose read-only/test CLI commands with \`rtk\`: \`rtk git\` (\`status\`/\`diff\`/\`log\`), \`rtk rg\`, \`rtk find "*" <dir>\`, \`rtk tsc\`/\`pytest\`/\`cargo\`/\`docker\`, and wrap verbose custom test scripts with \`rtk test <cmd>\` (on macOS/Linux \`rtk ls\` also works; avoid \`rtk tree\`/\`grep\`, and on Windows also avoid \`rtk ls\` and PowerShell \`Get-ChildItem\`/\`Select-String\`).${shellSetup}
+- NEVER wrap file edits, \`python -c\`, heredocs, redirects, pipes, short commands, \`--json\`/\`--porcelain\`, full/audit logs, or slow multi-package builds (like \`pnpm build\`) in \`rtk\`/\`rtk err\`—for slow builds, run raw (or capture stdout/stderr to a temp log and inspect that log on failure instead of re-running). Windows pip: \`rtk python -m pip\`.
 - Never install RTK or alter trust/telemetry; run \`rtk trust\` only with explicit user consent.`;
   }
 
   if (names.runProcess) {
     return `RTK OUTPUT COMPRESSION (WebCodex \`${names.runProcess}\` only)
 - Use executable \`rtk\` with original args (e.g. \`["git","log","-12"]\`) for supported commands with long human-readable output; include required schema params.${setup ? ` First: ${setup}.` : ''}
-- Use raw commands for unsupported, short, structured/machine-readable, full-log, hash, or audit output (or if RTK summary lacks detail). Windows pip: \`rtk python -m pip\`.
+- Use raw commands for unsupported, short, structured/machine-readable, full-log, hash, audit output, or slow multi-package builds (like \`pnpm build\`; on failure, inspect saved temp logs instead of re-running). Windows pip: \`rtk python -m pip\`.
 - Never install RTK or alter trust/telemetry; run \`rtk trust\` only with explicit user consent.`;
   }
 

@@ -4,7 +4,14 @@
 // Run: pnpm dlx tsx --test pages/content/src/core/metaTools.test.ts
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildUnknownToolError, compactInputSchema, executeMetaTool, GET_TOOL_SCHEMA, TOOL_LOOKUP } from './metaTools';
+import {
+  buildUnknownToolError,
+  compactInputSchema,
+  executeMetaTool,
+  GET_TOOL_SCHEMA,
+  resolveMetaToolName,
+  TOOL_LOOKUP,
+} from './metaTools';
 
 const sampleTools = [
   {
@@ -101,6 +108,25 @@ test('buildUnknownToolError ignores known, disabled-but-known, browser_*, meta-t
   assert.equal(buildUnknownToolError(GET_TOOL_SCHEMA, tools, enabled, false), null);
   assert.equal(buildUnknownToolError(TOOL_LOOKUP, tools, enabled, false), null);
   assert.equal(buildUnknownToolError('webcodex.edit_file', [], enabled, false), null);
+});
+
+test('resolveMetaToolName normalizes mistakenly prefixed meta-tools without hijacking advertised tools', () => {
+  assert.equal(resolveMetaToolName(GET_TOOL_SCHEMA, sampleTools), GET_TOOL_SCHEMA);
+  assert.equal(resolveMetaToolName(TOOL_LOOKUP, sampleTools), TOOL_LOOKUP);
+  assert.equal(resolveMetaToolName('webcodex.get_tool_schema', sampleTools), GET_TOOL_SCHEMA);
+  assert.equal(resolveMetaToolName('mcp__webcodex__get_tool_schema', sampleTools), GET_TOOL_SCHEMA);
+  assert.equal(resolveMetaToolName('webcodex.tool_lookup', sampleTools), TOOL_LOOKUP);
+  assert.equal(resolveMetaToolName('mcp__webcodex__tool_lookup', sampleTools), TOOL_LOOKUP);
+  assert.equal(resolveMetaToolName('.get_tool_schema', sampleTools), null);
+  assert.equal(resolveMetaToolName('webcodex.run_shell', sampleTools), null);
+
+  // If a server genuinely advertises a tool with that exact name, do not hijack it.
+  const withRealPrefixed = [...sampleTools, { name: 'srv.get_tool_schema', description: 'Server tool.' }];
+  assert.equal(resolveMetaToolName('srv.get_tool_schema', withRealPrefixed), null);
+
+  // Prefixed meta-tools must not fail buildUnknownToolError either.
+  assert.equal(buildUnknownToolError('webcodex.get_tool_schema', sampleTools, new Set(['webcodex.run_shell']), false), null);
+  assert.equal(buildUnknownToolError('webcodex.tool_lookup', sampleTools, new Set(['webcodex.run_shell']), false), null);
 });
 
 test('buildUnknownToolError truncates long tool lists cleanly with tool_lookup hint', () => {
