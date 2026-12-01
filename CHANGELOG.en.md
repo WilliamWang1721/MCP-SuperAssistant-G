@@ -10,6 +10,12 @@
 
 User-facing release history for **MCP SuperAssistant G**.
 
+### v0.2.4 (2026-12-01)
+
+- **Improved card contrast on dark containers and custom themes.** Function-call, function-result, and collapsed system/reminder cards now determine light vs. dark styling from the host container's effective background color or dark theme state, keeping dark surfaces legible on Gemini custom themes and preserving border/title contrast on AI Studio folded `<system>` / `<reminder>` cards.
+- **Reliable prefixed meta-tool resolution and auto-execution.** Namespaced meta-tool calls such as `webcodex.tool_lookup` are now normalized, resolved, and auto-executed consistently instead of triggering unknown-tool errors or skipped auto-submit tracking.
+- **Clearer WebCodex, RTK, and result-continuation prompts.** Clarified that scripts with multi-line bodies or nested quotes should prefer `webcodex.run_script` when enabled, `webcodex.run_shell` with `<<'EOF'` must pass `shell: "bash"` (otherwise default PowerShell hosts should pipe `@' ... '@ | python -`), file edits should be verified with a read-back in the same batch, and tool-result reminders continue cleanly.
+
 ### v0.2.3 (2026-11-30)
 
 - **Reliable multi-tool batching without premature auto-submit.** Fixed multi-call turns submitting after the first result and stranding slower sibling results in the composer; auto-submit now waits across model generation, auto-execute scheduling delays, chip expansion, and long-running (>60s) active tools before sending a single combined reply whose **Tool result** card expands to show every output in order.

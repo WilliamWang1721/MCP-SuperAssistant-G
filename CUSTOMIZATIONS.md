@@ -53,6 +53,16 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.md](README.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### v0.2.4（2026-12-01）
+
+- **深色容器主题检测与卡片高对比度同步：**
+  - `pages/content/src/render_prescript/src/utils/themeDetector.ts`、`pages/content/src/render_prescript/src/renderer/functionBlock.ts`、`functionResult.ts`、`components.ts`、`functionHistory.ts`、`pages/content/src/render_prescript/src/provenance/aistudioTurnGate.ts` 与 `aistudioAppsTurnGate.ts`：结合目标渲染宿主及祖先节点实际背景色亮度判断深/浅表面并同步卡片主题类（覆盖站点深色容器、AI Studio 历史重播与折叠 `<system>` / `<reminder>` 提示块），避免浅底浅字对比度失效。
+- **带前缀元工具归一化、自动执行与批量提交计数对齐：**
+  - `pages/content/src/render_prescript/src/utils/metaToolNames.ts`、`pages/content/src/core/metaTools.ts`、`pages/content/src/core/mcp-client.ts` 与 `pages/content/src/services/automation.service.ts`：新增命名空间前缀元工具（如 `webcodex.tool_lookup`）解析与预检豁免，补全自动执行匹配与 `call_id` 批内回传追踪。
+- **WebCodex / RTK 提示词硬化与测试覆盖：**
+  - `pages/content/src/components/sidebar/Instructions/webcodexInstructions.ts`、`instructionGeneratorCompact.ts`、`rtkInstructions.ts` 与 `website_specific_instruction/gemini.ts`：在 Full、Compact 与 Reminder 三处统一规范 `run_script` 优先策略、`run_shell` 使用 `<<'EOF'` 时显式传入 `shell: "bash"`、PowerShell 默认终端使用 `@' ... '@ | python -` 管道以及编辑后同批回读验证。
+  - `pages/content/src/core/metaTools.test.ts`、`instructionGeneratorCompact.test.ts`、`scripts/dom-tests/gemini.test.ts` 与 `scripts/dom-tests/aistudio.test.ts`：补充前缀元工具、提示词组合与深色容器/折叠卡片 DOM 回归测试。
+
 ### v0.2.3（2026-11-30）
 
 - **多工具合批等待、防抢跑串行提交与多结果折叠展示：**

@@ -53,6 +53,16 @@ After changing the toggle, re-run the generator and restart the proxy; the runni
 
 Detailed implementation-level notes for each release and fix. User-facing summaries live in [README.en.md](README.en.md) and [CHANGELOG.en.md](CHANGELOG.en.md).
 
+### v0.2.4 (2026-12-01)
+
+- **Effective-surface theme detection & high-contrast card sync:**
+  - `pages/content/src/render_prescript/src/utils/themeDetector.ts`, `pages/content/src/render_prescript/src/renderer/functionBlock.ts`, `functionResult.ts`, `components.ts`, `functionHistory.ts`, `pages/content/src/render_prescript/src/provenance/aistudioTurnGate.ts`, and `aistudioAppsTurnGate.ts`: derive dark/light card styling from the target container and ancestor effective background luminance alongside explicit dark classes, fixing low-contrast rendering on dark containers and keeping AI Studio folded `<system>` / `<reminder>` cards crisp.
+- **Prefixed meta-tool normalization, auto-execution & batch accounting:**
+  - `pages/content/src/render_prescript/src/utils/metaToolNames.ts`, `pages/content/src/core/metaTools.ts`, `pages/content/src/core/mcp-client.ts`, and `pages/content/src/services/automation.service.ts`: normalize namespaced meta-tool calls such as `webcodex.tool_lookup`, allow them through unknown-tool preflight checks, and align auto-execute and `call_id` batch submission tracking.
+- **WebCodex / RTK prompt hardening & regression coverage:**
+  - `pages/content/src/components/sidebar/Instructions/webcodexInstructions.ts`, `instructionGeneratorCompact.ts`, `rtkInstructions.ts`, and `website_specific_instruction/gemini.ts`: unify `run_script` preference for multi-line/nested-quote scripts, require `shell: "bash"` alongside `<<'EOF'` in `run_shell` (with `@' ... '@ | python -` for default PowerShell hosts), and restore read-back verification after edits across Full, Compact, and Reminder prompts.
+  - `pages/content/src/core/metaTools.test.ts`, `instructionGeneratorCompact.test.ts`, `scripts/dom-tests/gemini.test.ts`, and `scripts/dom-tests/aistudio.test.ts`: added unit and Chrome DOM regression tests covering prefixed meta-tools, prompt variants, dark containers, and folded cards.
+
 ### v0.2.3 (2026-11-30)
 
 - **Multi-call batch coalescing, preemptible serialized auto-submit & multi-result rendering:**
