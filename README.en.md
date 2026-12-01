@@ -34,9 +34,9 @@ This project supports and acknowledges the LINUX DO community. Thank you for giv
 
 ### v0.2.4 (2026-12-01)
 
-- **Improved card contrast on dark containers and custom themes.** Function-call, function-result, and collapsed system/reminder cards now determine light vs. dark styling from the host container's effective background color or dark theme state, keeping dark surfaces legible on Gemini custom themes and preserving border/title contrast on AI Studio folded `<system>` / `<reminder>` cards.
-- **Reliable prefixed meta-tool resolution and auto-execution.** Namespaced meta-tool calls such as `webcodex.tool_lookup` are now normalized, resolved, and auto-executed consistently instead of triggering unknown-tool errors or skipped auto-submit tracking.
-- **Clearer WebCodex, RTK, and result-continuation prompts.** Clarified that scripts with multi-line bodies or nested quotes should prefer `webcodex.run_script` when enabled, `webcodex.run_shell` with `<<'EOF'` must pass `shell: "bash"` (otherwise default PowerShell hosts should pipe `@' ... '@ | python -`), file edits should be verified with a read-back in the same batch, and tool-result reminders continue cleanly.
+- **Clearer cards on dark backgrounds.** Function-call, result, and system-prompt cards now follow the actual background lightness of their container instead of guessing from page-wide classes, fixing low-contrast text on dark surfaces such as Gemini custom themes.
+- **More reliable meta-tool handling, manual Run, and Disable All.** Prefixed meta-tool calls (such as `webcodex.tool_lookup`) now work reliably; clicking **Run** manually while auto-execute is queued cancels the pending timer so it never runs twice; disabling all tools also blocks meta-tool auto-execution and auto-delivery.
+- **Safer WebCodex and RTK prompts.** Both initial instructions and mid-chat reminders now prefer `run_script` for longer or quote-heavy scripts, distinguish Bash vs. Windows default PowerShell multiline syntax for `run_shell`, keep same-call edit verification, and avoid wrapping slow builds like `pnpm build` in RTK.
 
 > For earlier releases, see the [full changelog (CHANGELOG.en.md)](CHANGELOG.en.md).
 

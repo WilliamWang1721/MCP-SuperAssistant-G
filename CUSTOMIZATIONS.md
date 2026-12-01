@@ -55,13 +55,14 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 ### v0.2.4（2026-12-01）
 
-- **深色容器主题检测与卡片高对比度同步：**
-  - `pages/content/src/render_prescript/src/utils/themeDetector.ts`、`pages/content/src/render_prescript/src/renderer/functionBlock.ts`、`functionResult.ts`、`components.ts`、`functionHistory.ts`、`pages/content/src/render_prescript/src/provenance/aistudioTurnGate.ts` 与 `aistudioAppsTurnGate.ts`：结合目标渲染宿主及祖先节点实际背景色亮度判断深/浅表面并同步卡片主题类（覆盖站点深色容器、AI Studio 历史重播与折叠 `<system>` / `<reminder>` 提示块），避免浅底浅字对比度失效。
-- **带前缀元工具归一化、自动执行与批量提交计数对齐：**
-  - `pages/content/src/render_prescript/src/utils/metaToolNames.ts`、`pages/content/src/core/metaTools.ts`、`pages/content/src/core/mcp-client.ts` 与 `pages/content/src/services/automation.service.ts`：新增命名空间前缀元工具（如 `webcodex.tool_lookup`）解析与预检豁免，补全自动执行匹配与 `call_id` 批内回传追踪。
-- **WebCodex / RTK 提示词硬化与测试覆盖：**
-  - `pages/content/src/components/sidebar/Instructions/webcodexInstructions.ts`、`instructionGeneratorCompact.ts`、`rtkInstructions.ts` 与 `website_specific_instruction/gemini.ts`：在 Full、Compact 与 Reminder 三处统一规范 `run_script` 优先策略、`run_shell` 使用 `<<'EOF'` 时显式传入 `shell: "bash"`、PowerShell 默认终端使用 `@' ... '@ | python -` 管道以及编辑后同批回读验证。
-  - `pages/content/src/core/metaTools.test.ts`、`instructionGeneratorCompact.test.ts`、`scripts/dom-tests/gemini.test.ts` 与 `scripts/dom-tests/aistudio.test.ts`：补充前缀元工具、提示词组合与深色容器/折叠卡片 DOM 回归测试。
+- **按宿主容器实际背景亮度同步深/浅卡片主题：**
+  - `pages/content/src/render_prescript/src/utils/themeDetector.ts`、`pages/content/src/render_prescript/src/renderer/functionBlock.ts` 与 `functionResult.ts`：重构 `applyThemeClass(element, hostReference)`，结合渲染目标宿主及祖先节点的实际背景色亮度判断深/浅表面，在工具调用卡片、工具结果卡片及 `system-message-container` 插入宿主前同步 `theme-dark` / `theme-light`，解决深色容器内低对比度问题。
+- **带前缀元工具归一化、手动运行抢占与 Disable All 门控对齐：**
+  - `pages/content/src/render_prescript/src/utils/metaToolNames.ts`、`pages/content/src/core/metaTools.ts`、`pages/content/src/core/mcp-client.ts`、`pages/content/src/services/automation.service.ts`、`pages/content/src/render_prescript/src/provenance/aistudioTurnGate.ts` 与 `aistudioAppsTurnGate.ts`：新增 `resolveMetaToolName()` / `isLocalMetaTool()`，在客户端识别 `webcodex.tool_lookup` 等误加前缀的元工具调用同时避免劫持服务器实际声明的同名工具；暴露 `__mcpAvailableToolNames`，在 `enabledTools.size === 0`（Disable All）时同时阻断元工具的自动执行与自动回传，并允许开启 `autoExecute` 时无需额外开启 `autoDiscovery` 即可自动执行元工具。
+  - `pages/content/src/render_prescript/src/renderer/components.ts`、`functionBlock.ts` 与 `aistudioTurnGate.ts`：手动点击执行按钮时标记 `data-mcp-manual-executed="1"`、派发 `mcp:cancel-auto-execute` 取消已排队的 `scheduledAutoExecTimers` 定时器，并在 AI Studio 通过 `registerAistudioInvocation(..., 'manual')` 接管 `autoClaims`，防止手动运行后又被排队自动执行或 DOM 重挂载触发第二次调用。
+- **WebCodex / RTK 提示词硬化（含复核修复）与回归测试：**
+  - `pages/content/src/components/sidebar/Instructions/webcodexInstructions.ts`、`instructionGeneratorCompact.ts`、`rtkInstructions.ts` 与 `website_specific_instruction/gemini.ts`：在 Full、Compact 与 Reminder 三处统一引导「较长或含嵌套引号的读取/解析/编辑脚本优先用已启用的 `run_script`」；调用 `run_shell` 使用 `<<'EOF'` 时要求同次调用显式传 `shell: "bash"`，默认 PowerShell 终端省略 `shell` 并使用多行 here-string 管道传给 `python -`（移除按原样会报语法错误的单行示例）；恢复编辑后同次调用回读验证要求；`rtkInstructions.ts` 明确禁止用 `rtk` / `rtk err` 包裹 `pnpm build` 等耗时多包构建。
+  - `pages/content/src/core/metaTools.test.ts`、`instructionGeneratorCompact.test.ts`、`scripts/dom-tests/gemini.test.ts` 与 `scripts/dom-tests/aistudio.test.ts`：补充前缀元工具、提示词组合与深色容器、手动 Run 抢占、Disable All 门控的单元测试与无头 Chrome DOM 回归测试。
 
 ### v0.2.3（2026-11-30）
 
