@@ -1,12 +1,20 @@
 import { CONFIG } from '../core/config';
 import { debounce } from '../utils/index';
-import { renderFunctionCall, renderedFunctionBlocks, processedElements } from '../renderer/index';
+import {
+  renderFunctionCall,
+  renderedFunctionBlocks,
+  processedElements,
+  executionTracker,
+  performanceCleanup,
+} from '../renderer/index';
 import {
   monitorNode,
   streamingObservers,
   updateQueue,
   streamingLastUpdated,
   startProgressiveUpdates,
+  abruptlyEndedStreams,
+  completedStreams,
 } from './streamObserver';
 import { streamingContentLengths } from '../parser/index';
 import {
@@ -323,3 +331,50 @@ export const initializeObserver = (): void => {
     startDirectMonitoring();
   }
 };
+
+if (typeof document !== 'undefined' && !(document as any).__mcpGeminiReusedPreListenerBound) {
+  (document as any).__mcpGeminiReusedPreListenerBound = true;
+  document.addEventListener('mcp:gemini-reused-pre-mutated', (event: Event) => {
+    const pre = (event as CustomEvent<{ element?: HTMLElement }>).detail?.element;
+    if (!pre || !pre.isConnected) return;
+
+    const oldBlockId = pre.getAttribute('data-block-id') || pre.getAttribute('data-monitored-node');
+    if (oldBlockId) {
+      const observer = streamingObservers.get(oldBlockId);
+      if (observer) {
+        observer.disconnect();
+        streamingObservers.delete(oldBlockId);
+      }
+      completedStreams.delete(oldBlockId);
+      streamingLastUpdated.delete(oldBlockId);
+      abruptlyEndedStreams.delete(oldBlockId);
+      updateQueue.delete(oldBlockId);
+
+      document
+        .querySelectorAll(`.function-block[data-block-id="${oldBlockId}"], .function-block[data-block-id^="${oldBlockId}-s"]`)
+        .forEach(card => card.remove());
+
+      renderedFunctionBlocks.delete(oldBlockId);
+      Array.from(renderedFunctionBlocks.keys())
+        .filter(k => k.startsWith(`${oldBlockId}-s`))
+        .forEach(k => renderedFunctionBlocks.delete(k));
+
+      executionTracker.executed.delete(oldBlockId);
+      Array.from(executionTracker.executed)
+        .filter(k => k.startsWith(`${oldBlockId}-s`))
+        .forEach(k => executionTracker.executed.delete(k));
+
+      performanceCleanup.clearBlockCache(oldBlockId);
+    }
+
+    pre.removeAttribute('data-block-id');
+    pre.removeAttribute('data-monitored-node');
+    processedElements.delete(pre);
+    nonToolText.delete(pre);
+    pre.style.display = '';
+
+    if (!isProcessing) {
+      checkForUnprocessedFunctionCalls();
+    }
+  });
+}

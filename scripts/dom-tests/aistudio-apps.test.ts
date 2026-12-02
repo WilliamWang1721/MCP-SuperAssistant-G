@@ -33,6 +33,8 @@ import { automationService } from '@src/services/automation.service';
 import { useUIStore } from '@src/stores/ui.store';
 import { useToolStore } from '@src/stores/tool.store';
 import { useAdapterStore } from '@src/stores/adapter.store';
+import { useConnectionStore } from '@src/stores/connection.store';
+import { contextBridge } from '@src/core/context-bridge';
 
 declare global {
   interface Window {
@@ -763,6 +765,231 @@ async function main() {
     (window as any).__mcpToolEnablement = ['work_on_project'];
     assert(canAistudioAppsAutoExecute(probeEl, 'list_projects') === false, 'Disabled tool list_projects must stay blocked');
     assert(canAistudioAppsAutoExecute(probeEl, 'work_on_project') === true, 'Enabled tool work_on_project should pass');
+  });
+
+  // Test 8b: On the real /apps/<id> turn path, prefixed discovery meta-tools resolve locally and
+  // never reach the server, a real server tool advertised under the same suffix is never
+  // downgraded to the local meta-tool, and enablement/autoExecute gate execution and delivery.
+  await runTest('/apps/<id> prefixed meta-tools execute locally, real same-suffix server tools stay remote, and enablement gates delivery', async () => {
+    const origInit = contextBridge.initialize.bind(contextBridge);
+    const origSendMessage = contextBridge.sendMessage.bind(contextBridge);
+    const serverCalls: string[] = [];
+    const clientCalls: string[] = [];
+
+    (contextBridge as any).initialize = () => {};
+    (contextBridge as any).sendMessage = async (target: string, type: string, payload: any) => {
+      if (target === 'background' && type === 'mcp:call-tool') {
+        serverCalls.push(payload.toolName);
+        return { content: [{ type: 'text', text: `SERVER:${payload.toolName}` }] };
+      }
+      if (target === 'background' && type === 'connection:status-request') {
+        return { status: 'connected', isConnected: true };
+      }
+      return {};
+    };
+    const { mcpClient } = await import('@src/core/mcp-client');
+    await sleep(60); // Let McpClient's one-time requestInitialState() settle before scenarios reconfigure stores.
+    const origCallTool = mcpClient.callTool.bind(mcpClient);
+    (mcpClient as any).callTool = async (name: string, args: Record<string, unknown>) => {
+      clientCalls.push(name);
+      return origCallTool(name, args);
+    };
+
+    const chipCount = (): number =>
+      document.getElementById('mcp-input-chips-host')?.shadowRoot?.querySelectorAll('.chip').length ?? 0;
+
+    const runScenario = async (opts: {
+      path: string;
+      autoExecute: boolean;
+      autoDiscovery: boolean;
+      toolName: string;
+      params: Record<string, unknown>;
+      callId: number;
+      availableTools: Array<{ name: string; description: string; schema: string }>;
+      enabledTools: string[];
+      expectDelivery: boolean;
+    }) => {
+      inputChips.teardown();
+      automationService.cleanup();
+      renderedFunctionBlocks.clear();
+      __resetAistudioTurnGateForTests();
+      clientCalls.length = 0;
+      serverCalls.length = 0;
+
+      window.__setMockPath(opts.path);
+      const page = mountAistudioAppsWorkspaceDom();
+      setupStoresAndAdapter();
+      useConnectionStore.setState({ status: 'connected' });
+      useUIStore.setState(state => ({
+        ...state,
+        preferences: {
+          ...state.preferences,
+          autoExecute: opts.autoExecute,
+          autoDiscovery: opts.autoDiscovery,
+          autoInsert: true,
+          autoSubmit: true,
+          autoExecuteDelay: 0,
+          autoInsertDelay: 0,
+          autoSubmitDelay: 0,
+        },
+      }));
+      useToolStore.setState(state => ({
+        ...state,
+        availableTools: opts.availableTools,
+        enabledTools: new Set(opts.enabledTools),
+      }));
+      resetAistudioAppsTurnGateForTests();
+      initializeAistudioAppsTurnGate();
+      (window as any).mcpClient = mcpClient;
+      await automationService.initialize();
+
+      const ta = page.editor as HTMLTextAreaElement;
+      ta.value = `Test ${opts.toolName}`;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      page.getSendButton()!.dispatchEvent(makeTrustedEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+      await sleep(80);
+      assert(page.sentMessages.length === 1, `[${opts.toolName}] initial prompt must arm the active /apps turn`);
+      const promptCount = page.sentMessages.length;
+
+      const pre = makeJsonlPre(`apps-meta-${opts.callId}`, opts.toolName, opts.callId, opts.params);
+      page.chatPane.appendChild(pre);
+      assert(renderFunctionCall(pre, { current: false }), `[${opts.toolName}] card should render`);
+
+      const deadline = Date.now() + (opts.expectDelivery ? 6000 : 1900);
+      while (Date.now() < deadline) {
+        if (opts.expectDelivery && page.sentMessages.length > promptCount) break;
+        await sleep(50);
+      }
+
+      const sentReply = page.sentMessages[promptCount] || '';
+      return {
+        execCount: clientCalls.length,
+        serverCalls: [...serverCalls],
+        autoReturnCount: page.sentMessages.length - promptCount,
+        sentReply,
+        resultBlocks: (sentReply.match(/<function_result\b/g) || []).length,
+        composerDraft: ta.value,
+        chipCount: chipCount(),
+      };
+    };
+
+    try {
+      const discoveryTools = [
+        { name: 'webcodex.run_shell', description: 'Run shell command.', schema: '{}' },
+        { name: 'webcodex.read_files', description: 'Read files.', schema: '{}' },
+      ];
+      const discoveryEnabled = discoveryTools.map(t => t.name);
+
+      // 1. Prefixed local discovery meta-tool, Auto Discovery ON + Auto Execute OFF:
+      //    1 local execution, 1 returned result block, 0 server calls.
+      const local = await runScenario({
+        path: '/apps/meta-local-prefixed',
+        autoExecute: false,
+        autoDiscovery: true,
+        toolName: 'webcodex.get_tool_schema',
+        params: { names: ['webcodex.run_shell'] },
+        callId: 201,
+        availableTools: discoveryTools,
+        enabledTools: discoveryEnabled,
+        expectDelivery: true,
+      });
+      assert(
+        local.execCount === 1 && local.serverCalls.length === 0,
+        `Prefixed local meta-tool must execute once locally and never reach the server: ${JSON.stringify(local)}`,
+      );
+      assert(local.autoReturnCount === 1, `Prefixed local meta-tool must auto-return once: ${JSON.stringify(local)}`);
+      assert(local.resultBlocks === 1 && local.sentReply.includes('call_id="201"'), `Expected 1 result block for call 201: ${local.sentReply}`);
+      assert(local.sentReply.includes('webcodex.run_shell'), `Schema reply must carry the requested tool: ${local.sentReply}`);
+      assert(local.composerDraft === '' && local.chipCount === 0, `Auto-return must not leave a draft or chip: ${JSON.stringify(local)}`);
+
+      // 2. A real server tool advertised under the same suffix (published but disabled):
+      //    0 executions, 0 returned results, and no local downgrade.
+      const sameSuffixTools = [
+        ...discoveryTools,
+        { name: 'srv.get_tool_schema', description: 'Real server schema tool.', schema: '{}' },
+      ];
+      const serverDisabled = await runScenario({
+        path: '/apps/meta-server-same-suffix-disabled',
+        autoExecute: true,
+        autoDiscovery: true,
+        toolName: 'srv.get_tool_schema',
+        params: { names: ['webcodex.run_shell'] },
+        callId: 202,
+        availableTools: sameSuffixTools,
+        enabledTools: discoveryEnabled,
+        expectDelivery: false,
+      });
+      assert(
+        serverDisabled.execCount === 0 && serverDisabled.serverCalls.length === 0 && serverDisabled.autoReturnCount === 0,
+        `Disabled real same-suffix server tool must stay blocked without local fallback: ${JSON.stringify(serverDisabled)}`,
+      );
+
+      // 3. Same real server tool enabled, Auto Discovery ON only (Auto Execute OFF): still 0/0.
+      const serverDiscoveryOnly = await runScenario({
+        path: '/apps/meta-server-discovery-only',
+        autoExecute: false,
+        autoDiscovery: true,
+        toolName: 'srv.get_tool_schema',
+        params: { names: ['webcodex.run_shell'] },
+        callId: 203,
+        availableTools: sameSuffixTools,
+        enabledTools: [...discoveryEnabled, 'srv.get_tool_schema'],
+        expectDelivery: false,
+      });
+      assert(
+        serverDiscoveryOnly.execCount === 0 &&
+          serverDiscoveryOnly.serverCalls.length === 0 &&
+          serverDiscoveryOnly.autoReturnCount === 0,
+        `Auto Discovery alone must not run a real server tool: ${JSON.stringify(serverDiscoveryOnly)}`,
+      );
+
+      // 4. Same tool enabled with Auto Execute ON: exactly 1 server call and 1 returned result block.
+      const serverEnabled = await runScenario({
+        path: '/apps/meta-server-enabled',
+        autoExecute: true,
+        autoDiscovery: true,
+        toolName: 'srv.get_tool_schema',
+        params: { names: ['webcodex.run_shell'] },
+        callId: 204,
+        availableTools: sameSuffixTools,
+        enabledTools: [...discoveryEnabled, 'srv.get_tool_schema'],
+        expectDelivery: true,
+      });
+      assert(serverEnabled.execCount === 1, `Enabled real server tool must execute once: ${JSON.stringify(serverEnabled)}`);
+      assert(
+        serverEnabled.serverCalls.join(',') === 'srv.get_tool_schema',
+        `Enabled real server tool must reach the server exactly once: ${JSON.stringify(serverEnabled.serverCalls)}`,
+      );
+      assert(serverEnabled.autoReturnCount === 1 && serverEnabled.resultBlocks === 1, `Expected 1 returned block: ${JSON.stringify(serverEnabled)}`);
+      assert(
+        serverEnabled.sentReply.includes('call_id="204"') && serverEnabled.sentReply.includes('SERVER:srv.get_tool_schema'),
+        `Result must carry the server payload for call 204: ${serverEnabled.sentReply}`,
+      );
+
+      // 5. Disable All: the prefixed meta-tool can neither execute nor return.
+      const disabledAll = await runScenario({
+        path: '/apps/meta-prefixed-disable-all',
+        autoExecute: true,
+        autoDiscovery: true,
+        toolName: 'webcodex.get_tool_schema',
+        params: { names: ['webcodex.run_shell'] },
+        callId: 205,
+        availableTools: discoveryTools,
+        enabledTools: [],
+        expectDelivery: false,
+      });
+      assert(
+        disabledAll.execCount === 0 && disabledAll.serverCalls.length === 0 && disabledAll.autoReturnCount === 0,
+        `Disable All must block prefixed meta-tools from executing or returning: ${JSON.stringify(disabledAll)}`,
+      );
+      assert(disabledAll.composerDraft === '' && disabledAll.chipCount === 0, `Disable All must leave no draft or chip: ${JSON.stringify(disabledAll)}`);
+    } finally {
+      (contextBridge as any).initialize = origInit;
+      (contextBridge as any).sendMessage = origSendMessage;
+      (mcpClient as any).callTool = origCallTool;
+      mcpClient.cleanup();
+      delete (window as any).__mcpAvailableToolNames;
+    }
   });
 
   // Test 9: Failed callTool execution persists in history while pre-flight !isReady() and context-invalid do not

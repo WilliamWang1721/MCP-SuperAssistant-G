@@ -26,8 +26,9 @@ tsconfig.tsbuildinfo
 **/bun.lock
 **/.gitt
 
-# local scratch docs (untracked notes, not part of the repo)
-docs/
+# local scratch docs (untracked notes, not part of the repo); the testing guide is tracked
+docs/*
+!docs/testing.md
 
 # editor / OS
 .DS_Store

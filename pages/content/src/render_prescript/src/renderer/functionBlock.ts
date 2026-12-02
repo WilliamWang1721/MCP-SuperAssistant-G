@@ -20,17 +20,29 @@ import { setI18nAttr } from '@extension/shared';
 import { telemetry } from '../../../utils/telemetry';
 import {
   claimAistudioAutomaticInvocation,
+  getAistudioCycleEpoch,
   getAistudioProvenance,
   isAistudioAutomaticActionEnabled,
   isAistudioHost,
   isAistudioProvenanceCurrent,
+  isAistudioTurnDeferred,
+  onAistudioDeferredTurnStateChange,
   releaseAistudioAutomaticInvocation,
   type AistudioProvenance,
 } from '../provenance/aistudioTurnGate';
 import {
+  buildGeminiLogicalCallKey,
   canGeminiAutoExecute,
+  claimGeminiAutomaticInvocation,
+  getGeminiTurnIdentity,
+  isGeminiAutomaticInvocationActive,
   isGeminiHost,
+  isGeminiTurnCurrent,
+  isGeminiTurnDeferred,
   observeGeminiBlock,
+  onGeminiDeferredTurnStateChange,
+  releaseGeminiAutomaticInvocation,
+  type GeminiTurnIdentity,
 } from '../provenance/geminiTurnGate';
 import {
   canAistudioAppsAutoExecute,
@@ -56,6 +68,15 @@ const USER_MESSAGE_SELECTOR = [
   'div._9663006', // DeepSeek (hashed class; no stable attribute exists)
 ].join(', ');
 const isInUserMessage = (el: Element): boolean => !!el.closest(USER_MESSAGE_SELECTOR);
+
+// The parser confirmed this card's call is closed. Announce it so the stalled-stream observer can
+// drop that card's stale warning. A document event (not an import) keeps the renderer and observer
+// modules independent — a direct import here closes an init cycle through renderer/index.
+const announceFunctionCallCompleted = (blockId: string, card: HTMLElement): void => {
+  if (card.classList.contains('function-stalled') || card.querySelector('.stalled-indicator')) {
+    document.dispatchEvent(new CustomEvent('mcp:function-call-completed', { detail: { blockId, card } }));
+  }
+};
 
 // Grok on X renders each code line as <span class="block"> with no newline characters, so textContent
 // glues the JSONL lines together and line-based name/call-id parsing fails. Rebuild the line breaks.
@@ -89,7 +110,10 @@ const CACHE_TTL = 1000; // 1 second cache TTL
 // ponytail: enqueue order = card completion order = call_id order within a block; DOM order across blocks.
 let execChain: Promise<void> = Promise.resolve();
 const scheduledAutoExecBlocks = new Set<string>();
-const scheduledAutoExecTimers = new Map<string, { timeoutKey: string; invocationId?: string | null }>();
+const scheduledAutoExecTimers = new Map<
+  string,
+  { timeoutKey: string; invocationId?: string | null; geminiInvocationId?: string | null; geminiLogicalKey?: string | null }
+>();
 const syncAutoExecScheduledCount = (): void => {
   if (typeof window !== 'undefined') {
     (window as any).__mcpAutoExecScheduled = scheduledAutoExecBlocks.size;
@@ -105,14 +129,26 @@ const clearAutoExecScheduled = (blockId: string): void => {
     syncAutoExecScheduledCount();
   }
 };
-const cancelScheduledAutoExecution = (blockId: string): void => {
-  const entry = scheduledAutoExecTimers.get(blockId);
-  if (entry) {
-    PerformanceUtils.cleanupTimeout(entry.timeoutKey);
-    releaseAistudioAutomaticInvocation(entry.invocationId);
-    scheduledAutoExecTimers.delete(blockId);
+const cancelScheduledAutoExecution = (blockId?: string | null, geminiLogicalKey?: string | null): void => {
+  const idsToCancel = new Set<string>();
+  if (blockId) idsToCancel.add(blockId);
+  if (geminiLogicalKey) {
+    for (const [id, entry] of scheduledAutoExecTimers) {
+      if (entry.geminiLogicalKey === geminiLogicalKey) {
+        idsToCancel.add(id);
+      }
+    }
   }
-  executionTracker.cleanupBlock(blockId);
+  for (const id of idsToCancel) {
+    const entry = scheduledAutoExecTimers.get(id);
+    if (entry) {
+      PerformanceUtils.cleanupTimeout(entry.timeoutKey);
+      releaseAistudioAutomaticInvocation(entry.invocationId);
+      releaseGeminiAutomaticInvocation(entry.geminiInvocationId);
+      scheduledAutoExecTimers.delete(id);
+    }
+    executionTracker.cleanupBlock(id);
+  }
 };
 if (typeof window !== 'undefined') {
   (window as any).__mcpExecPending = 0;
@@ -121,8 +157,10 @@ if (typeof window !== 'undefined') {
 if (typeof document !== 'undefined' && !(document as any).__mcpCancelAutoExecListenerBound) {
   (document as any).__mcpCancelAutoExecListenerBound = true;
   document.addEventListener('mcp:cancel-auto-execute', (event: Event) => {
-    const blockId = (event as CustomEvent<{ blockId?: string }>).detail?.blockId;
-    if (blockId) cancelScheduledAutoExecution(blockId);
+    const detail = (event as CustomEvent<{ blockId?: string; geminiLogicalKey?: string | null }>).detail;
+    if (detail?.blockId || detail?.geminiLogicalKey) {
+      cancelScheduledAutoExecution(detail.blockId, detail.geminiLogicalKey);
+    }
   });
 }
 
@@ -241,7 +279,16 @@ const isExtensionContextAlive = (): boolean => {
  * On AI Studio the call must still belong to the current submission turn and the tool must still
  * be enabled. Other hosts keep their existing behavior.
  */
-const canAutoExecuteNow = (block: HTMLElement | null, details: { functionName: string; provenance?: AistudioProvenance | null }): boolean => {
+const canAutoExecuteNow = (
+  block: HTMLElement | null,
+  details: {
+    functionName: string;
+    callId?: string;
+    provenance?: AistudioProvenance | null;
+    geminiTurn?: GeminiTurnIdentity | null;
+    geminiInvocationId?: string | null;
+  },
+): boolean => {
   if (!isExtensionContextAlive()) return false;
   if (block?.getAttribute('data-mcp-manual-executed') === '1') return false;
   const automationState = getAutomationState();
@@ -249,7 +296,19 @@ const canAutoExecuteNow = (block: HTMLElement | null, details: { functionName: s
   if (!settingOn) return false;
   if (isDiscoveryBlockedByDisableAll(details.functionName)) return false;
 
-  if (isGeminiHost()) return canGeminiAutoExecute(block);
+  if (isGeminiHost()) {
+    if (!canGeminiAutoExecute(block)) return false;
+    if (details.geminiTurn && !isGeminiTurnCurrent(block, details.geminiTurn)) return false;
+    if (
+      details.geminiTurn &&
+      details.callId &&
+      details.geminiInvocationId &&
+      !isGeminiAutomaticInvocationActive(details.geminiTurn, details.callId, details.geminiInvocationId)
+    ) {
+      return false;
+    }
+    return true;
+  }
   if (isAistudioAppsHost()) return canAistudioAppsAutoExecute(block, details.functionName);
   if (!isAistudioHost()) return true;
   if (!isAistudioAutomaticActionEnabled(details.functionName)) return false;
@@ -1231,6 +1290,7 @@ const AutoExecutionUtils = {
       if (attempts > MAX_AUTO_EXECUTE_ATTEMPTS) {
         logger.debug(`Auto-execute: Giving up on block ${blockId} after ${attempts - 1} attempts`);
         releaseAistudioAutomaticInvocation(functionDetails.invocationId);
+        releaseGeminiAutomaticInvocation(functionDetails.geminiInvocationId);
         executionTracker.cleanupBlock(blockId);
         return;
       }
@@ -1245,13 +1305,40 @@ const AutoExecutionUtils = {
 
       const timeoutKey = `auto-exec-${blockId}-${attempts}`;
       markAutoExecScheduled(blockId);
-      scheduledAutoExecTimers.set(blockId, { timeoutKey, invocationId: functionDetails.invocationId });
+      scheduledAutoExecTimers.set(blockId, {
+        timeoutKey,
+        invocationId: functionDetails.invocationId,
+        geminiInvocationId: functionDetails.geminiInvocationId,
+        geminiLogicalKey: functionDetails.geminiLogicalKey,
+      });
       PerformanceUtils.setManagedTimeout(
         timeoutKey,
         () => {
           scheduledAutoExecTimers.delete(blockId);
           try {
+          if (
+            isGeminiHost() &&
+            functionDetails.geminiTurn &&
+            !isGeminiAutomaticInvocationActive(
+              functionDetails.geminiTurn,
+              functionDetails.callId,
+              functionDetails.geminiInvocationId,
+            )
+          ) {
+            logger.debug(`Auto-execute: Gemini logical call no longer active for block ${blockId}; cancelling`);
+            executionTracker.cleanupBlock(blockId);
+            return;
+          }
+
           let currentBlock = document.querySelector<HTMLDivElement>(`.function-block[data-block-id="${blockId}"]`);
+          if (
+            currentBlock &&
+            isGeminiHost() &&
+            functionDetails.geminiTurn &&
+            !isGeminiTurnCurrent(currentBlock, functionDetails.geminiTurn)
+          ) {
+            currentBlock = null;
+          }
 
           if (!currentBlock) {
             logger.debug(`Auto-execute: Original block ${blockId} not found. Searching for replacement...`);
@@ -1267,16 +1354,17 @@ const AutoExecutionUtils = {
             } else {
               logger.debug(`Auto-execute: Giving up on block ${blockId} - not found in DOM`);
               releaseAistudioAutomaticInvocation(functionDetails.invocationId);
+              releaseGeminiAutomaticInvocation(functionDetails.geminiInvocationId);
               executionTracker.cleanupBlock(blockId);
             }
             return;
           }
 
-          // On AI Studio, turn provenance + logical invocation claims govern replay/dedupe per
-          // turn; URL-keyed localStorage history breaks shared /prompts/new_chat and repeated
-          // calls across later turns in the same conversation.
+          // On AI Studio and Gemini, turn provenance + logical invocation claims govern replay/dedupe
+          // per turn; URL-keyed localStorage history keeps "Last run / Run again" working without
+          // blocking repeated calls across later turns in the same conversation.
           const finalCheckExecuted =
-            isAistudioHost() || isAistudioAppsHost()
+            isAistudioHost() || isAistudioAppsHost() || isGeminiHost()
               ? null
               : getPreviousExecution(
                   functionDetails.functionName,
@@ -1291,6 +1379,7 @@ const AutoExecutionUtils = {
 
           if (!canAutoExecuteNow(currentBlock, functionDetails)) {
             logger.debug(`Auto-execute: eligibility changed before click for block ${blockId}; cancelling`);
+            releaseGeminiAutomaticInvocation(functionDetails.geminiInvocationId);
             executionTracker.cleanupBlock(blockId);
             return;
           }
@@ -1303,19 +1392,31 @@ const AutoExecutionUtils = {
             execChain = execChain
               .then(async () => {
                 try {
+                  let activeBlock: HTMLDivElement | null = blockToSettle;
+                  if (isGeminiHost() && !activeBlock.isConnected) {
+                    activeBlock = AutoExecutionUtils.findReplacementBlock(functionDetails);
+                  }
                   // Re-check immediately before the queued click: a delayed batch, a settings
                   // change, Disable All, navigation or a remount may have invalidated it.
-                  if (!canAutoExecuteNow(blockToSettle, functionDetails)) {
+                  if (!activeBlock || !canAutoExecuteNow(activeBlock, functionDetails)) {
                     logger.debug(`Auto-execute: eligibility changed in queue for block ${blockId}; skipping click`);
+                    releaseGeminiAutomaticInvocation(functionDetails.geminiInvocationId);
                     return;
                   }
                   telemetry('auto_execute');
-                  const queuedButton = blockToSettle.querySelector<HTMLButtonElement>('.execute-button');
+                  const queuedButton = activeBlock.querySelector<HTMLButtonElement>('.execute-button');
                   if (functionDetails.invocationId && queuedButton) {
                     queuedButton.setAttribute('data-mcp-invocation-id', functionDetails.invocationId);
                   }
-                  queuedButton?.click();
-                  await waitForSettled(blockToSettle);
+                  if (functionDetails.geminiInvocationId && queuedButton) {
+                    queuedButton.setAttribute('data-mcp-gemini-invocation-id', functionDetails.geminiInvocationId);
+                  }
+                  try {
+                    queuedButton?.click();
+                  } finally {
+                    queuedButton?.removeAttribute('data-mcp-gemini-invocation-id');
+                  }
+                  await waitForSettled(activeBlock);
                 } catch (e) {
                   logger.error('Auto-execute chain error:', e);
                 }
@@ -1331,11 +1432,13 @@ const AutoExecutionUtils = {
             } else {
               logger.debug(`Auto-execute: Giving up on block ${blockId} - button not found`);
               releaseAistudioAutomaticInvocation(functionDetails.invocationId);
+              releaseGeminiAutomaticInvocation(functionDetails.geminiInvocationId);
               executionTracker.cleanupBlock(blockId);
             }
           }
           } catch (error) {
             logger.error(`Auto-execute timer error for block ${blockId}:`, error);
+            releaseGeminiAutomaticInvocation(functionDetails.geminiInvocationId);
             executionTracker.cleanupBlock(blockId);
           }
         },
@@ -1357,6 +1460,14 @@ const AutoExecutionUtils = {
       const callId = block.querySelector('.call-id')?.textContent?.trim();
 
       if (name === functionDetails.functionName && callId === functionDetails.callId) {
+        if (isGeminiHost()) {
+          if (block.getAttribute('data-mcp-manual-executed') === '1') continue;
+          if (functionDetails.geminiTurn && !isGeminiTurnCurrent(block, functionDetails.geminiTurn)) continue;
+          if (!canGeminiAutoExecute(block)) continue;
+          logger.debug(`Auto-execute: Found replacement block for Gemini turn, attempting execution.`);
+          return block;
+        }
+
         const alreadyExecuted =
           isAistudioHost() || isAistudioAppsHost()
             ? null
@@ -1375,6 +1486,150 @@ const AutoExecutionUtils = {
     return null;
   },
 };
+
+interface DeferredAistudioCard {
+  block: HTMLPreElement;
+  cardDiv: HTMLDivElement;
+  cardId: string;
+  epoch: number;
+  functionName: string;
+  callId: string;
+  contentSignature: string;
+  params: Record<string, any>;
+}
+
+/**
+ * AI Studio cards that rendered complete before this turn could be positively identified: the
+ * submitted user bubble can mount empty and receive its text afterwards, so the gate has not bound
+ * the turn yet. They remain pending (never executed) and are re-derived only when the turn binding
+ * changes. Historical cards, later turns and other conversations are rejected by the gate itself.
+ */
+const pendingAistudioCards = new Map<string, DeferredAistudioCard>();
+
+const deferAistudioCard = (entry: Omit<DeferredAistudioCard, 'epoch'>): void => {
+  const epoch = getAistudioCycleEpoch();
+  if (epoch === null) return;
+  pendingAistudioCards.set(entry.cardId, { ...entry, epoch });
+};
+
+const recheckDeferredAistudioCards = (): void => {
+  if (!isAistudioHost() || pendingAistudioCards.size === 0) return;
+  const epoch = getAistudioCycleEpoch();
+  for (const [cardId, entry] of Array.from(pendingAistudioCards.entries())) {
+    if (!entry.block.isConnected || !entry.cardDiv.isConnected) {
+      pendingAistudioCards.delete(cardId);
+      continue;
+    }
+    // A manual Run takes over this call; the automatic path must never run a second time.
+    if (entry.cardDiv.getAttribute('data-mcp-manual-executed') === '1') {
+      pendingAistudioCards.delete(cardId);
+      continue;
+    }
+    // A new send, navigation or cancelled cycle invalidates the pending card.
+    if (epoch === null || epoch !== entry.epoch) {
+      pendingAistudioCards.delete(cardId);
+      continue;
+    }
+    const provenance = getAistudioProvenance(entry.block);
+    if (!provenance) {
+      if (!isAistudioTurnDeferred(entry.block)) pendingAistudioCards.delete(cardId);
+      continue;
+    }
+    pendingAistudioCards.delete(cardId);
+
+    const automationState = getAutomationState();
+    const isMeta = isMetaTool(entry.functionName);
+    if (automationState.autoExecute !== true && !(isMeta && automationState.autoDiscovery)) continue;
+    if (isDiscoveryBlockedByDisableAll(entry.functionName)) continue;
+    if (!isAistudioAutomaticActionEnabled(entry.functionName)) continue;
+    if (executionTracker.isBlockExecuted(cardId) === true) continue;
+
+    const invocationId = claimAistudioAutomaticInvocation(provenance, entry.callId);
+    if (!invocationId) continue;
+
+    executionTracker.markFunctionExecuted(entry.callId, entry.contentSignature, entry.functionName);
+    executionTracker.markBlockExecuted(cardId);
+    logger.debug(`Auto-execution: deferred AI Studio card ${cardId} (${entry.functionName}) became current`);
+
+    AutoExecutionUtils.setupOptimizedAutoExecution(cardId, {
+      functionName: entry.functionName,
+      callId: entry.callId,
+      contentSignature: entry.contentSignature,
+      params: entry.params,
+      provenance,
+      invocationId,
+      geminiTurn: null,
+      geminiInvocationId: null,
+      geminiLogicalKey: null,
+    });
+  }
+};
+
+if (typeof document !== 'undefined' && !(document as any).__mcpAistudioDeferredListenerBound) {
+  (document as any).__mcpAistudioDeferredListenerBound = true;
+  onAistudioDeferredTurnStateChange(recheckDeferredAistudioCards);
+}
+
+interface DeferredGeminiCard {
+  block: HTMLPreElement;
+  cardDiv: HTMLDivElement;
+  cardId: string;
+  functionName: string;
+  callId: string;
+  contentSignature: string;
+  params: Record<string, any>;
+}
+const pendingGeminiDeferredCards = new Map<string, DeferredGeminiCard>();
+
+const recheckDeferredGeminiCards = (): void => {
+  if (!isGeminiHost() || pendingGeminiDeferredCards.size === 0) return;
+  for (const [cardId, entry] of Array.from(pendingGeminiDeferredCards.entries())) {
+    if (
+      !entry.block.isConnected ||
+      !entry.cardDiv.isConnected ||
+      entry.cardDiv.getAttribute('data-mcp-manual-executed') === '1'
+    ) {
+      pendingGeminiDeferredCards.delete(cardId);
+      continue;
+    }
+    const geminiTurn = getGeminiTurnIdentity(entry.block);
+    if (!geminiTurn) {
+      if (!isGeminiTurnDeferred(entry.block)) {
+        pendingGeminiDeferredCards.delete(cardId);
+      }
+      continue;
+    }
+
+    pendingGeminiDeferredCards.delete(cardId);
+    if (!isExtensionContextAlive() || isInUserMessage(entry.block)) continue;
+    const automationState = getAutomationState();
+    const isMeta = isMetaTool(entry.functionName);
+    const settingOn = automationState.autoExecute || (isMeta && automationState.autoDiscovery);
+    if (!settingOn || isDiscoveryBlockedByDisableAll(entry.functionName)) continue;
+    if (executionTracker.isBlockExecuted(cardId) === true) continue;
+
+    const geminiInvocationId = claimGeminiAutomaticInvocation(geminiTurn, entry.callId);
+    if (!geminiInvocationId) continue;
+
+    executionTracker.markBlockExecuted(cardId);
+    AutoExecutionUtils.setupOptimizedAutoExecution(cardId, {
+      functionName: entry.functionName,
+      callId: entry.callId,
+      contentSignature: entry.contentSignature,
+      params: entry.params,
+      provenance: null,
+      invocationId: null,
+      geminiTurn,
+      geminiInvocationId,
+      geminiLogicalKey: buildGeminiLogicalCallKey(geminiTurn, entry.callId),
+    });
+  }
+};
+
+if (typeof document !== 'undefined' && !(document as any).__mcpGeminiDeferredListenerBound) {
+  (document as any).__mcpGeminiDeferredListenerBound = true;
+  onGeminiDeferredTurnStateChange(recheckDeferredGeminiCards);
+}
 
 // Configure Monaco once before rendering any blocks
 if (typeof window !== 'undefined') {
@@ -1442,6 +1697,12 @@ const renderCard = (
     if (!isComplete && !isPreExistingIncomplete) {
       blockDiv.classList.add('function-loading');
     }
+  }
+
+  // This segment's own function_call_end arrived: clear only this card's warning. Sibling
+  // segments of the same base id that are still open keep their indicator and detection.
+  if (isComplete) {
+    announceFunctionCallCompleted(cardId, blockDiv);
   }
 
   const cachedElements = CacheUtils.getCachedElements(blockDiv);
@@ -1603,11 +1864,11 @@ const renderCard = (
       const isMeta = isMetaTool(functionName);
       const autoDiscovery = automationState.autoDiscovery;
       const provenance = getAistudioProvenance(block);
-      // On AI Studio, turn provenance + claimAistudioAutomaticInvocation already dedupe each
-      // logical (userTurnId, modelTurnId, callId); URL-keyed history must not block new turns
-      // on shared /prompts/new_chat or later turns reusing call_id=1.
+      const geminiTurn = isGeminiHost() ? getGeminiTurnIdentity(block) : null;
+      // On AI Studio and Gemini, turn provenance + logical invocation claims already dedupe each
+      // logical turn+callId; URL-keyed history must not block repeated calls across later turns.
       const alreadyExec =
-        !isAistudioHost() && !isAistudioAppsHost() && contentSignature
+        !isAistudioHost() && !isAistudioAppsHost() && !isGeminiHost() && contentSignature
           ? executionTracker.isFunctionExecuted(callId, contentSignature, functionName)
           : false;
       if (contentSignature && !alreadyExec) {
@@ -1619,12 +1880,35 @@ const renderCard = (
           return;
         }
         // AI Studio: only a model turn positively tied to this submission may auto-run. Historical
-        // cards remain visible and manually runnable.
+        // cards remain visible and manually runnable. A card whose user turn is still mounting
+        // (empty bubble receiving text later) stays pending and is rechecked on that binding signal.
         if (isAistudioHost() && (!provenance || !isAistudioAutomaticActionEnabled(functionName))) {
+          if (!provenance && isAistudioAutomaticActionEnabled(functionName) && isAistudioTurnDeferred(block)) {
+            deferAistudioCard({
+              block,
+              cardDiv: blockDiv,
+              cardId,
+              functionName,
+              callId,
+              contentSignature: contentSignature!,
+              params: completeParameters || {},
+            });
+          }
           logger.debug(`Auto-execution blocked for non-current AI Studio turn ${cardId} (${functionName})`);
           return;
         }
-        if (isGeminiHost() && !canGeminiAutoExecute(block)) {
+        if (isGeminiHost() && !geminiTurn) {
+          if (isGeminiTurnDeferred(block)) {
+            pendingGeminiDeferredCards.set(cardId, {
+              block,
+              cardDiv: blockDiv,
+              cardId,
+              functionName,
+              callId,
+              contentSignature,
+              params: completeParameters || {},
+            });
+          }
           logger.debug(`Auto-execution blocked for historical Gemini turn ${cardId} (${functionName})`);
           return;
         }
@@ -1646,7 +1930,17 @@ const renderCard = (
           return;
         }
 
-        executionTracker.markFunctionExecuted(callId, contentSignature, functionName);
+        const geminiInvocationId = isGeminiHost()
+          ? claimGeminiAutomaticInvocation(geminiTurn, callId)
+          : null;
+        if (isGeminiHost() && !geminiInvocationId) {
+          logger.debug(`Auto-execution already claimed for Gemini call ${callId}; skipping duplicate card`);
+          return;
+        }
+
+        if (!isGeminiHost()) {
+          executionTracker.markFunctionExecuted(callId, contentSignature, functionName);
+        }
         executionTracker.markBlockExecuted(cardId);
 
         const functionDetails = {
@@ -1656,6 +1950,9 @@ const renderCard = (
           params: completeParameters || {},
           provenance,
           invocationId,
+          geminiTurn,
+          geminiInvocationId,
+          geminiLogicalKey: geminiTurn ? buildGeminiLogicalCallKey(geminiTurn, callId) : null,
         };
 
         AutoExecutionUtils.setupOptimizedAutoExecution(cardId, functionDetails);
@@ -1671,6 +1968,10 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
   // With the default ['pre', 'code'] targets a <code> inside a <pre> is a second target for the same
   // call; rendering both stacks duplicate cards (and the outer pre then re-parses the inner card's text).
   if (block.parentElement?.closest(CONFIG.targetSelectors.join(', '))) return false;
+
+  // A re-render of a pending AI Studio card is itself a binding signal: re-derive provenance for
+  // the deferred cards instead of waiting for another DOM change. Bounded by the pending map size.
+  if (isAistudioHost() && pendingAistudioCards.size > 0) recheckDeferredAistudioCards();
 
   injectStreamingStyles();
 
@@ -1718,27 +2019,25 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
     return false;
   }
 
-  const existingFunctionBlock = document.querySelector(`.function-block[data-block-id="${blockId}"]`);
-  // Skip re-rendering only once Card 0 is complete AND no sibling card (-s*) is still loading
-  // AND every JSON segment already has a rendered card. Otherwise the closing chunk of Card 2/3
-  // would be dropped as soon as functionInfo.isComplete flips true because Card 0 completed earlier.
-  const hasLoadingCard = !!document.querySelector(
-    `.function-block.function-loading[data-block-id="${blockId}"], .function-block.function-loading[data-block-id^="${blockId}-s"]`,
-  );
-  const renderedCardCount = document.querySelectorAll(
-    `.function-block[data-block-id="${blockId}"], .function-block[data-block-id^="${blockId}-s"]`,
-  ).length;
-  const expectedCardCount =
-    functionInfo.detectedBlockType === 'json' ? splitJSONFunctionSegments(getBlockText(block)).length : 1;
-  if (
-    existingFunctionBlock &&
-    existingFunctionBlock.classList.contains('function-complete') &&
-    functionInfo.isComplete &&
-    !hasLoadingCard &&
-    renderedCardCount >= expectedCardCount
-  ) {
-    if (CONFIG.debug) logger.debug(`Skipping render for completed block ${blockId}`);
-    return false;
+  const segments = functionInfo.detectedBlockType === 'json' ? splitJSONFunctionSegments(getBlockText(block)) : [];
+
+  // A stalled card also has no spinner. Skip only when every expected segment has
+  // finished rendering its controls and has no warning left to clear.
+  if (functionInfo.isComplete) {
+    const cards = document.querySelectorAll<HTMLElement>(
+      `.function-block[data-block-id="${blockId}"], .function-block[data-block-id^="${blockId}-s"]`,
+    );
+    if (
+      cards.length === Math.max(1, segments.length) &&
+      Array.from(cards).every(card =>
+        card.matches('.function-complete:not(.function-loading):not(.function-stalled)') &&
+        !card.querySelector('.stalled-indicator') &&
+        card.querySelector('.execute-button'),
+      )
+    ) {
+      if (CONFIG.debug) logger.debug(`Skipping render for completed block ${blockId}`);
+      return false;
+    }
   }
 
   const preExistingIncompleteBlocks = (window as any).preExistingIncompleteBlocks || new Set<string>();
@@ -1747,18 +2046,14 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
   // Multi-call block (jsonl only): one message may carry several function-call
   // groups. Render one card per group and stop; the single-card path below stays
   // byte-identical for XML and single-group JSON (this branch is never entered there).
-  if (functionInfo.detectedBlockType === 'json') {
-    const rawContentForSplit = getBlockText(block);
-    const segments = splitJSONFunctionSegments(rawContentForSplit);
-    if (segments.length > 1) {
-      processedElements.add(block);
-      block.setAttribute('data-block-id', blockId);
-      segments.forEach((seg, i) => {
-        const cardId = i === 0 ? blockId : `${blockId}-s${i}`;
-        renderCard(block, cardId, seg, analyzeJSONSegment(seg), isPreExistingIncomplete);
-      });
-      return true;
-    }
+  if (segments.length > 1) {
+    processedElements.add(block);
+    block.setAttribute('data-block-id', blockId);
+    segments.forEach((seg, i) => {
+      const cardId = i === 0 ? blockId : `${blockId}-s${i}`;
+      renderCard(block, cardId, seg, analyzeJSONSegment(seg), isPreExistingIncomplete);
+    });
+    return true;
   }
 
   let existingDiv = renderedFunctionBlocks.get(blockId);
@@ -1854,6 +2149,7 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
     }
   }
 
+  if (functionInfo.isComplete) announceFunctionCallCompleted(blockId, blockDiv);
   const cachedElements = CacheUtils.getCachedElements(blockDiv);
 
   // Handle function name creation or update
@@ -2053,11 +2349,11 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
       const isMeta = isMetaTool(functionName);
       const autoDiscovery = automationState.autoDiscovery;
       const provenance = getAistudioProvenance(block);
-      // On AI Studio, turn provenance + claimAistudioAutomaticInvocation already dedupe each
-      // logical (userTurnId, modelTurnId, callId); URL-keyed history must not block new turns
-      // on shared /prompts/new_chat or later turns reusing call_id=1.
+      const geminiTurn = isGeminiHost() ? getGeminiTurnIdentity(block) : null;
+      // On AI Studio and Gemini, turn provenance + logical invocation claims already dedupe each
+      // logical turn+callId; URL-keyed history must not block repeated calls across later turns.
       const alreadyExec =
-        !isAistudioHost() && !isAistudioAppsHost() && contentSignature
+        !isAistudioHost() && !isAistudioAppsHost() && !isGeminiHost() && contentSignature
           ? executionTracker.isFunctionExecuted(callId, contentSignature, functionName)
           : false;
       if (contentSignature && !alreadyExec) {
@@ -2070,10 +2366,32 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
           return true;
         }
         if (isAistudioHost() && (!provenance || !isAistudioAutomaticActionEnabled(functionName))) {
+          if (!provenance && isAistudioAutomaticActionEnabled(functionName) && isAistudioTurnDeferred(block)) {
+            deferAistudioCard({
+              block,
+              cardDiv: blockDiv,
+              cardId: blockId,
+              functionName,
+              callId,
+              contentSignature: contentSignature!,
+              params: completeParameters || {},
+            });
+          }
           logger.debug(`Auto-execution blocked for non-current AI Studio turn ${blockId} (${functionName})`);
           return true;
         }
-        if (isGeminiHost() && !canGeminiAutoExecute(block)) {
+        if (isGeminiHost() && !geminiTurn) {
+          if (isGeminiTurnDeferred(block)) {
+            pendingGeminiDeferredCards.set(blockId, {
+              block,
+              cardDiv: blockDiv,
+              cardId: blockId,
+              functionName,
+              callId,
+              contentSignature,
+              params: completeParameters || {},
+            });
+          }
           logger.debug(`Auto-execution blocked for historical Gemini turn ${blockId} (${functionName})`);
           return true;
         }
@@ -2095,7 +2413,17 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
           return true;
         }
 
-        executionTracker.markFunctionExecuted(callId, contentSignature, functionName);
+        const geminiInvocationId = isGeminiHost()
+          ? claimGeminiAutomaticInvocation(geminiTurn, callId)
+          : null;
+        if (isGeminiHost() && !geminiInvocationId) {
+          logger.debug(`Auto-execution already claimed for Gemini call ${callId}; skipping duplicate card`);
+          return true;
+        }
+
+        if (!isGeminiHost()) {
+          executionTracker.markFunctionExecuted(callId, contentSignature, functionName);
+        }
         executionTracker.markBlockExecuted(blockId);
 
         logger.debug(`Setting up auto-execution for block ${blockId} (${functionName})`);
@@ -2107,6 +2435,9 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
           params: completeParameters || {},
           provenance,
           invocationId,
+          geminiTurn,
+          geminiInvocationId,
+          geminiLogicalKey: geminiTurn ? buildGeminiLogicalCallKey(geminiTurn, callId) : null,
         };
 
         AutoExecutionUtils.setupOptimizedAutoExecution(blockId, functionDetails);
@@ -2218,8 +2549,10 @@ export const performanceCleanup = {
   clearAllCaches: (): void => {
     renderedFunctionBlocks.clear();
     pendingDOMUpdates.clear();
+    pendingGeminiDeferredCards.clear();
     activeTimeouts.forEach(timeoutId => clearTimeout(timeoutId));
     activeTimeouts.clear();
+    scheduledAutoExecTimers.clear();
     scheduledAutoExecBlocks.clear();
     syncAutoExecScheduledCount();
   },
@@ -2227,6 +2560,7 @@ export const performanceCleanup = {
   clearBlockCache: (blockId: string): void => {
     renderedFunctionBlocks.delete(blockId);
     pendingDOMUpdates.delete(blockId);
+    pendingGeminiDeferredCards.delete(blockId);
     clearAutoExecScheduled(blockId);
 
     const timeoutKeysToClean = Array.from(activeTimeouts.keys()).filter(key => key.includes(blockId));

@@ -133,7 +133,7 @@ async function runSuite(chromePath, suiteArg) {
         chromeProc?.kill();
         server?.close();
         reject(new Error(`Timed out waiting for headless Chrome test report (${suiteName})`));
-      }, 120000);
+      }, 240000);
 
       server = http.createServer((req, res) => {
         if (req.url === '/') {

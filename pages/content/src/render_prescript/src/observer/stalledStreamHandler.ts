@@ -1,5 +1,5 @@
 import { CONFIG } from '../core/config';
-import { streamingLastUpdated, checkStreamingUpdates } from './streamObserver';
+import { streamingLastUpdated, checkStreamingUpdates, abruptlyEndedStreams } from './streamObserver';
 import { renderedFunctionBlocks, renderFunctionCall } from '../renderer/index';
 import { createLogger } from '@extension/shared/lib/logger';
 
@@ -227,6 +227,37 @@ export const createStalledIndicator = (blockId: string, block: HTMLElement, isAb
 };
 
 /**
+ * Drop the stalled / abruptly-ended state of ONE card once the parser confirms its call is
+ * closed, so the orange banner and `function-stalled` styling do not outlive the recovery.
+ * Multi-call blocks key every segment separately (`${blockId}-s1`, …); a sibling that is still
+ * open keeps its own indicator, because only the ids passed in here are cleared.
+ */
+export const clearStalledStateForCard = (blockId: string, card?: HTMLElement | null): void => {
+  stalledStreams.delete(blockId);
+  stalledStreamRetryCount.delete(blockId);
+  window._stalledStreams?.delete(blockId);
+  abruptlyEndedStreams.delete(blockId);
+
+  const block = card ?? document.querySelector<HTMLElement>(`.function-block[data-block-id="${blockId}"]`);
+  if (!block) return;
+
+  block.classList.remove('function-stalled');
+  block.querySelectorAll('.stalled-indicator').forEach(indicator => indicator.remove());
+};
+
+// The renderer announces parser-confirmed completions as a document event so neither side has to
+// import the other (that import closed an init cycle through renderer/index). Clear only the card
+// named by the event; siblings of the same base id keep their own warning until they close too.
+if (typeof document !== 'undefined' && !(document as any).__mcpStalledCompletionListenerBound) {
+  (document as any).__mcpStalledCompletionListenerBound = true;
+  document.addEventListener('mcp:function-call-completed', (event: Event) => {
+    const detail = (event as CustomEvent<{ blockId?: string; card?: HTMLElement }>).detail;
+    if (!detail?.blockId) return;
+    clearStalledStateForCard(detail.blockId, detail.card ?? null);
+  });
+}
+
+/**
  * Check for stalled streams
  */
 export const checkStalledStreams = (): void => {
@@ -361,6 +392,11 @@ export const startStalledStreamDetection = (): void => {
     document.addEventListener('stream-abruptly-ended', (event: Event) => {
       const detail = (event as CustomEvent).detail;
       if (detail && detail.element && detail.blockId) {
+        // A completion may have landed between detection and dispatch (or the event is still
+        // queued from an earlier tick). Never re-attach a stale warning to a closed call.
+        if (detail.element.classList.contains('function-complete')) {
+          return;
+        }
         if (CONFIG.debug) {
           logger.debug('Handling abruptly ended stream', detail);
         }

@@ -16,7 +16,13 @@ import {
   registerAistudioInvocation,
   type AistudioProvenance,
 } from '../provenance/aistudioTurnGate';
-import { canGeminiAutoExecute, isGeminiHost } from '../provenance/geminiTurnGate';
+import {
+  canGeminiAutoExecute,
+  claimGeminiManualInvocation,
+  getGeminiTurnIdentity,
+  isGeminiAutomaticInvocationActive,
+  isGeminiHost,
+} from '../provenance/geminiTurnGate';
 import { canAistudioAppsAutoExecute, isAistudioAppsHost } from '../provenance/aistudioAppsTurnGate';
 import { getCurrentConversationSessionId, isSameConversationContext } from '../provenance/conversationRoute';
 
@@ -421,20 +427,40 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
   executeButton.onclick = async (event?: MouseEvent) => {
     const fnBlock = blockDiv.closest('.function-block') as HTMLElement | null;
     const provenance = getAistudioProvenance(fnBlock);
+    const geminiAutoInvocationId = isGeminiHost()
+      ? executeButton.getAttribute('data-mcp-gemini-invocation-id')
+      : null;
+    if (geminiAutoInvocationId) {
+      executeButton.removeAttribute('data-mcp-gemini-invocation-id');
+    }
     // A programmatic click is the renderer's automatic path and must pass every live gate.
     // A trusted click is the user's explicit action: it may run historical cards, but its result
     // still carries no provenance so automation cannot insert/submit it into a stale context.
-    const isAutomaticClick = event ? event.isTrusted === false : false;
+    const isAutomaticClick = isGeminiHost()
+      ? Boolean(geminiAutoInvocationId)
+      : event
+        ? event.isTrusted === false
+        : false;
     if (!isAutomaticClick && fnBlock) {
       fnBlock.setAttribute('data-mcp-manual-executed', '1');
       const manualBlockId = fnBlock.getAttribute('data-block-id');
-      if (manualBlockId) {
-        document.dispatchEvent(new CustomEvent('mcp:cancel-auto-execute', { detail: { blockId: manualBlockId } }));
+      const geminiLogicalKey = isGeminiHost() ? claimGeminiManualInvocation(fnBlock, callId) : null;
+      if (manualBlockId || geminiLogicalKey) {
+        document.dispatchEvent(
+          new CustomEvent('mcp:cancel-auto-execute', { detail: { blockId: manualBlockId, geminiLogicalKey } }),
+        );
       }
     }
     if (isAutomaticClick && fnBlock?.getAttribute('data-mcp-manual-executed') === '1') {
       logger.debug(`Blocked automatic execute click for manually executed call ${functionName}`);
       return;
+    }
+    if (isGeminiHost() && isAutomaticClick) {
+      const currentTurn = getGeminiTurnIdentity(fnBlock);
+      if (!currentTurn || !isGeminiAutomaticInvocationActive(currentTurn, callId, geminiAutoInvocationId)) {
+        logger.debug(`Blocked stale automatic execute click for Gemini call ${functionName}`);
+        return;
+      }
     }
     if (isAistudioHost() && isAutomaticClick) {
       if (
@@ -463,7 +489,7 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
         invocationId = createAistudioInvocationId('manual');
       }
       const kind = isAutomaticClick ? 'automatic' : 'manual';
-      if (provenance && !registerAistudioInvocation(provenance, callId, invocationId, kind) && isAutomaticClick) {
+      if (!registerAistudioInvocation(provenance, callId, invocationId, kind, fnBlock) && isAutomaticClick) {
         logger.debug(`Blocked duplicate automatic invocation registration for AI Studio call ${callId}`);
         return;
       }

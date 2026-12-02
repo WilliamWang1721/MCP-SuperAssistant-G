@@ -16,7 +16,7 @@ import {
   streamingObservers,
   streamingLastUpdated,
 } from '@src/render_prescript/src/observer/streamObserver';
-import { checkForUnprocessedFunctionCalls } from '@src/render_prescript/src/observer/mutationObserver';
+import { checkForUnprocessedFunctionCalls, startDirectMonitoring, stopDirectMonitoring } from '@src/render_prescript/src/observer/mutationObserver';
 import { useUIStore } from '@src/stores/ui.store';
 import { useToolStore } from '@src/stores/tool.store';
 import { useAdapterStore } from '@src/stores/adapter.store';
@@ -26,7 +26,7 @@ import { renderFunctionResult } from '@src/render_prescript/src/renderer/functio
 import { forceThemeRedetection } from '@src/render_prescript/src/utils/themeDetector';
 import { styles as functionBlockStyles } from '@src/render_prescript/src/renderer/styles';
 import { initializeGeminiTurnGate, notifyGeminiSubmission, resetGeminiTurnGateForTests } from '@src/render_prescript/src/provenance/geminiTurnGate';
-import { getPreviousExecution } from '@src/render_prescript/src/mcpexecute/storage';
+import { getPreviousExecution, generateContentSignature } from '@src/render_prescript/src/mcpexecute/storage';
 
 declare global {
   interface Window {
@@ -42,6 +42,13 @@ const assert = (cond: unknown, msg: string): void => {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);
 };
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const waitFor = async (cond: () => boolean, ms: number, message: string): Promise<void> => {
+  const deadline = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() >= deadline) throw new Error(message);
+    await sleep(50);
+  }
+};
 
 // --- Theme contrast helpers -------------------------------------------------
 const ensureCardStyles = (): void => {
@@ -182,6 +189,7 @@ async function runTest(name: string, fn: () => Promise<void>) {
     renderedFunctionBlocks.clear();
     inputChips.teardown();
     automationService.cleanup();
+    stopDirectMonitoring();
     stopStalledStreamDetection();
     abruptlyEndedStreams.clear();
     completedStreams.clear();
@@ -201,6 +209,7 @@ async function runTest(name: string, fn: () => Promise<void>) {
     (window as any).__mcpAutoExecScheduled = 0;
     inputChips.teardown();
     automationService.cleanup();
+    stopDirectMonitoring();
     stopStalledStreamDetection();
     resetGeminiTurnGateForTests();
   }
@@ -341,6 +350,250 @@ async function main() {
     createStalledIndicator('block-manual', manualCard, true);
     assert(manualCard.querySelector('.spinner') === null, 'createStalledIndicator must remove .spinner');
     assert(manualCard.classList.contains('function-stalled'), 'createStalledIndicator must add function-stalled');
+  });
+
+  // Test 5b: A live call that pauses and later resumes must clear its own warning and keep the
+  // existing single execution / delivery counts. The real doc observer starts the monitoring.
+  await runTest('Live single-call stream warns once while paused and clears the warning after it closes', async () => {
+    window.__setMockPath('/app/fg-stale-warning-live');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        calls.push(String(args?.command ?? ''));
+        return `ok:${String(args?.command ?? '')}`;
+      },
+    };
+
+    page.editor.textContent = 'Run streaming call';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const uq = document.createElement('user-query');
+    uq.textContent = 'Run streaming call';
+    const mr = document.createElement('model-response');
+    mr.id = 'resp-stream-warning';
+    const pre = document.createElement('pre');
+    const openLines = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'streaming-marker' }),
+    ];
+    pre.textContent = openLines.join('\n');
+    mr.appendChild(pre);
+    document.body.append(uq, mr);
+
+    const card = (): HTMLElement | null => mr.querySelector<HTMLElement>('.function-block');
+    await waitFor(
+      () => !!card()?.querySelector('.abruptly-ended-indicator'),
+      9000,
+      'no abrupt warning appeared while the call stayed open',
+    );
+    assert(
+      card()!.querySelectorAll('.abruptly-ended-indicator').length === 1,
+      'exactly one warning must be shown for the paused call',
+    );
+    assert(card()!.classList.contains('function-stalled'), 'paused card must switch to the stalled state');
+    assert(card()!.querySelector('.spinner') === null, 'paused card must not keep spinning');
+    assert(calls.length === 0, 'an unclosed call must not execute yet');
+
+    pre.textContent = openLines.concat(JSON.stringify({ type: 'function_call_end', call_id: 1 })).join('\n');
+    await waitFor(
+      () => !!card()?.classList.contains('function-complete'),
+      5000,
+      'card did not complete after the closing line arrived',
+    );
+    assert(
+      card()!.querySelector('.stalled-indicator') === null,
+      'call_id=1 is complete but the abrupt warning is still visible',
+    );
+    assert(!card()!.classList.contains('function-stalled'), 'stalled styling must be removed on completion');
+    assert(card()!.querySelector('.execute-button') !== null, 'completed card must keep its Run button');
+
+    const execDeadline = Date.now() + 4000;
+    while (Date.now() < execDeadline && calls.length < 1) await sleep(50);
+    assert(
+      calls.length === 1 && calls[0] === 'streaming-marker',
+      `expected exactly one execution of the closed call, got ${JSON.stringify(calls)}`,
+    );
+
+    await waitFor(() => page.sentMessages.length > 0, 5000, 'the recovered call did not return its result');
+    await sleep(2500);
+    assert(card()!.querySelector('.stalled-indicator') === null, 'the warning must not reappear after completion');
+    assert(!card()!.classList.contains('function-stalled'), 'stalled styling must not reappear after completion');
+    assert(calls.length === 1, `completion must not trigger a second execution, got ${JSON.stringify(calls)}`);
+    assert(page.sentMessages.length === 1, 'a recovered call must submit exactly one message');
+    assert((page.sentMessages[0].match(/<function_result\b/g) || []).length === 1, 'expected one result block');
+    assert(page.sentMessages[0].includes('ok:streaming-marker'), 'the submitted result must belong to this call');
+  });
+
+  // Test 5c: Negative control — a genuinely truncated stream keeps its warning and never executes.
+  await runTest('Truly truncated single-call stream keeps its warning without executing', async () => {
+    document.body.innerHTML = '';
+    startStalledStreamDetection();
+
+    const pre = document.createElement('pre');
+    pre.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 7 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'never-closed' }),
+    ].join('\n');
+    document.body.appendChild(pre);
+    assert(checkForUnprocessedFunctionCalls() === 1, 'truncated block must still render');
+
+    const card = (): HTMLElement | null => document.querySelector<HTMLElement>('.function-block');
+    const warnDeadline = Date.now() + 9000;
+    while (Date.now() < warnDeadline && !card()?.querySelector('.abruptly-ended-indicator')) await sleep(50);
+    assert(!!card()?.querySelector('.abruptly-ended-indicator'), 'truncated stream must keep warning the user');
+
+    // A further chunk that still leaves the call open must not clear the warning either.
+    pre.textContent += '\n';
+    await sleep(1200);
+    assert(
+      !!card()?.querySelector('.abruptly-ended-indicator'),
+      'warning must stay while the call is still unclosed',
+    );
+    assert(card()!.classList.contains('function-stalled'), 'stalled state must stay on the truncated card');
+    assert(card()!.querySelector('.execute-button') === null, 'a truncated card must not offer Run');
+    assert(
+      (window as any).__mcpExecPending === 0 && (window as any).__mcpAutoExecScheduled === 0,
+      'a truncated card must not schedule or run anything',
+    );
+  });
+
+  // Test 5d: Mixed multi-call — the late -s1 segment clears only itself once it closes; the already
+  // completed sibling is neither warned nor cleared as a side effect.
+  await runTest('Multi-call late segment clears only its own warning after sibling already completed', async () => {
+    document.body.innerHTML = '';
+    startStalledStreamDetection();
+
+    const pre = document.createElement('pre');
+    pre.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'first-call' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 2 }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'second-call' }),
+    ].join('\n');
+    document.body.appendChild(pre);
+    assert(checkForUnprocessedFunctionCalls() === 1, 'multi-call block must render');
+
+    const baseId = pre.getAttribute('data-block-id')!;
+    const card0 = document.querySelector<HTMLElement>(`.function-block[data-block-id="${baseId}"]`)!;
+    const card1 = document.querySelector<HTMLElement>(`.function-block[data-block-id="${baseId}-s1"]`)!;
+    assert(!!card0 && !!card1, 'both cards must exist');
+    assert(!card0.classList.contains('function-loading'), 'first call must already be closed');
+    assert(card0.querySelector('.execute-button') !== null, 'the closed first call must keep its Run button');
+    assert(card1.classList.contains('function-loading'), 'second call must still be loading');
+
+    const warnDeadline = Date.now() + 9000;
+    while (Date.now() < warnDeadline && !card1.querySelector('.abruptly-ended-indicator')) await sleep(50);
+    assert(!!card1.querySelector('.abruptly-ended-indicator'), 'the open segment must show its own warning');
+    assert(
+      card0.querySelector('.stalled-indicator') === null && !card0.classList.contains('function-stalled'),
+      'the already completed sibling must not be warned',
+    );
+
+    pre.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'first-call' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 2 }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'second-call' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 2 }),
+    ].join('\n');
+    const closeDeadline = Date.now() + 5000;
+    while (Date.now() < closeDeadline && !card1.classList.contains('function-complete')) await sleep(50);
+    assert(card1.classList.contains('function-complete'), 'late segment must complete through the live update path');
+    assert(
+      card1.querySelector('.stalled-indicator') === null,
+      'the recovered segment must drop its own warning',
+    );
+    assert(!card1.classList.contains('function-stalled'), 'the recovered segment must drop stalled styling');
+    assert(!!card1.querySelector('.execute-button'), 'the recovered segment must also be runnable');
+    assert(
+      card0.querySelector('.stalled-indicator') === null && !card0.classList.contains('function-stalled'),
+      'the sibling must stay clean after the late segment recovers',
+    );
+
+    // A queued repeat update of the same closed block must not re-attach the old warning.
+    pre.textContent += '\n';
+    await sleep(1200);
+    assert(card0.querySelector('.stalled-indicator') === null, 'sibling warning must not be re-attached');
+    assert(card1.querySelector('.stalled-indicator') === null, 'late segment warning must not be re-attached');
+    assert(
+      (window as any).__mcpExecPending === 0 && (window as any).__mcpAutoExecScheduled === 0,
+      'automation is off: no execution may be scheduled by the warning cleanup',
+    );
+  });
+
+  for (const secondAlreadyOpen of [true, false]) {
+    const timing = secondAlreadyOpen ? 'open together' : 'opened after the first warning';
+    await runTest(`Two paused calls recover independently: ${timing}`, async () => {
+      document.body.innerHTML = '';
+      startStalledStreamDetection();
+      const start = (id: number) => JSON.stringify({ type: 'function_call_start', name: 'run_shell', call_id: id });
+      const end = (id: number) => JSON.stringify({ type: 'function_call_end', call_id: id });
+      const parameter = (id: number) => JSON.stringify({ type: 'parameter', key: 'command', value: `probe-${id}` });
+      const first = [start(1), parameter(1)];
+      const second = [start(2), parameter(2)];
+      const pre = document.createElement('pre');
+      pre.textContent = (secondAlreadyOpen ? first.concat(second) : first).join('\n');
+      document.body.append(pre);
+      assert(checkForUnprocessedFunctionCalls() === 1, 'streaming source must render');
+      const base = pre.dataset.blockId!;
+      const card = (id: string) => document.querySelector<HTMLElement>(`.function-block[data-block-id="${id}"]`);
+      const warns = (id: string) => !!card(id)?.querySelector('.abruptly-ended-indicator');
+      const runnable = (id: string) => !!card(id)?.querySelector('.execute-button');
+      const sibling = `${base}-s1`;
+      await waitFor(() => warns(base) && (!secondAlreadyOpen || warns(sibling)), 9000, 'open calls should warn');
+
+      const mixed = [...first, end(1), ...second];
+      pre.textContent = mixed.join('\n');
+      await waitFor(() => !warns(base) && runnable(base), 5000, 'first closed call must recover');
+      await waitFor(() => warns(sibling), 9000, 'second open call must warn even after the first one recovers');
+      assert(!runnable(sibling), 'second call is still incomplete');
+      pre.textContent = [...mixed, end(2)].join('\n');
+      await waitFor(() => !warns(sibling) && runnable(sibling), 5000, 'second closed call must recover');
+      assert(!warns(base) && runnable(base), 'first card must stay runnable without a warning');
+    });
+  }
+
+  // Test 5e: The existing XML completion path clears the same warning.
+  await runTest('XML function call clears the abrupt warning once function_calls closes', async () => {
+    document.body.innerHTML = '';
+    startStalledStreamDetection();
+
+    const pre = document.createElement('pre');
+    pre.textContent =
+      '<function_calls>\n<invoke name="webcodex.run_shell" call_id="x1">\n<parameter name="command">echo hi';
+    document.body.appendChild(pre);
+    assert(checkForUnprocessedFunctionCalls() === 1, 'XML block must render');
+
+    const card = (): HTMLElement | null => document.querySelector<HTMLElement>('.function-block');
+    const warnDeadline = Date.now() + 9000;
+    while (Date.now() < warnDeadline && !card()?.querySelector('.abruptly-ended-indicator')) await sleep(50);
+    assert(!!card()?.querySelector('.abruptly-ended-indicator'), 'unclosed XML call must warn');
+
+    pre.textContent =
+      '<function_calls>\n<invoke name="webcodex.run_shell" call_id="x1">\n<parameter name="command">echo hi</parameter>\n</invoke>\n</function_calls>';
+    const closeDeadline = Date.now() + 5000;
+    while (Date.now() < closeDeadline && !card()?.classList.contains('function-complete')) await sleep(50);
+    assert(card()!.classList.contains('function-complete'), 'closed XML call must complete');
+    assert(card()!.querySelector('.stalled-indicator') === null, 'closed XML call must drop the warning');
+    assert(!card()!.classList.contains('function-stalled'), 'closed XML call must drop stalled styling');
   });
 
   // Test 6: Remind inserts lightweight MCP Reminder chip and flushes cleanly with user draft on submit
@@ -1536,6 +1789,99 @@ async function main() {
     assert(page.sentMessages[0].includes('long-exec-res-1'), `Combined send missing long-exec-res-1: ${page.sentMessages[0]}`);
     assert(page.sentMessages[0].includes('long-exec-res-2'), `Combined send missing long-exec-res-2: ${page.sentMessages[0]}`);
     void adapter;
+  });
+
+  // Test 23b (v0.2.3 gate): past the 60s hard cap, only __mcpAutoExecScheduled or only
+  // __mcpExecPending non-zero must still hold the batch; clearing that single flag releases
+  // exactly one send containing both results.
+  await runTest('Past 60s cap, only __mcpAutoExecScheduled or only __mcpExecPending still defers the second result until cleared', async () => {
+    for (const flag of ['scheduled', 'pending'] as const) {
+      inputChips.teardown();
+      automationService.cleanup();
+      (window as any).__mcpAutoExecScheduled = 0;
+      (window as any).__mcpExecPending = 0;
+
+      window.__setMockPath(`/app/chat-60s-cap-only-${flag}`);
+      const page = mountGeminiDom();
+      const adapter = setupGeminiAdapter();
+      await automationService.initialize();
+
+      document.dispatchEvent(
+        new CustomEvent('mcp:tool-execution-complete', {
+          detail: {
+            callId: '1',
+            functionName: 'run_shell',
+            result: `<function_result call_id="1">only-${flag}-1</function_result>`,
+          },
+        }),
+      );
+      await sleep(150);
+
+      // Simulate a batch deferred past the 60s hard cap, with only one in-flight flag still set.
+      (automationService as any).submitDeferStart = Date.now() - 65000;
+      if (flag === 'scheduled') (window as any).__mcpAutoExecScheduled = 1;
+      else (window as any).__mcpExecPending = 1;
+
+      const before = (automationService as any).getSubmitBatchBusyReasons();
+      assert(
+        before.scheduled === (flag === 'scheduled') && before.pending === (flag === 'pending'),
+        `${flag}: only its own in-flight flag may be set: ${JSON.stringify(before)}`,
+      );
+      assert(
+        before.running === false && before.inserting === false,
+        `${flag}: no other in-flight work may be simulated: ${JSON.stringify(before)}`,
+      );
+
+      // Second result is not ready yet; the flag alone must still hold the batch past 60s.
+      await sleep(2100);
+      assert(
+        page.sentMessages.length === 0,
+        `${flag}: must not send before the second result is ready, got ${page.sentMessages.length}`,
+      );
+
+      document.dispatchEvent(
+        new CustomEvent('mcp:tool-execution-complete', {
+          detail: {
+            callId: '2',
+            functionName: 'run_shell',
+            result: `<function_result call_id="2">only-${flag}-2</function_result>`,
+          },
+        }),
+      );
+      await sleep(1300);
+      assert(
+        page.sentMessages.length === 0,
+        `${flag}: second result ready while its flag is still set must not send, got ${page.sentMessages.length}`,
+      );
+
+      if (flag === 'scheduled') (window as any).__mcpAutoExecScheduled = 0;
+      else (window as any).__mcpExecPending = 0;
+      const after = (automationService as any).getSubmitBatchBusyReasons();
+      assert(
+        after.scheduled === false && after.pending === false,
+        `${flag}: cleared flag must be reflected before releasing: ${JSON.stringify(after)}`,
+      );
+
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && page.sentMessages.length === 0) await sleep(80);
+      assert(
+        page.sentMessages.length === 1,
+        `${flag}: expected exactly one combined send after clearing, got ${page.sentMessages.length}`,
+      );
+      const sent = page.sentMessages[0];
+      assert(
+        sent.includes(`only-${flag}-1`) && sent.includes(`only-${flag}-2`),
+        `${flag}: combined send missing a result: ${sent}`,
+      );
+      assert(
+        (sent.match(/<function_result\b/g) || []).length === 2,
+        `${flag}: combined send must carry exactly two result blocks: ${sent}`,
+      );
+
+      await sleep(1200);
+      assert(page.sentMessages.length === 1, `${flag}: clearing must not produce a second send, got ${page.sentMessages.length}`);
+      void adapter;
+    }
   });
 
   // Test 24 (Round-3 P1): Tool started in Gemini conversation A must not auto-send into conversation B after switching mid-execution
@@ -2762,6 +3108,1843 @@ async function main() {
       delete (window as any).mcpClient;
       delete (window as any).__mcpAvailableToolNames;
     }
+  });
+
+  // Test 30: Steps 10 -> 10b -> 14 repeated webcodex.run_shell (project ~p1, call_id: 1) across turns
+  await runTest('Gemini executes and auto-submits repeated identical tool calls with call_id=1 across turns (Steps 10 -> 10b -> 14)', async () => {
+    window.__setMockPath('/app/fg-steps-10-10b-14');
+    const page = mountGeminiDom();
+    const adapter = setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+
+    const common = String.raw`$env:JAVA_HOME = (Resolve-Path 'bookreader\.tooling\jdk\jdk-17.0.20.1+1').Path; $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"; Set-Location bookreader; .\gradlew.bat :androidApp:testDebugUnitTest`;
+    const withCompile = [common, ':androidApp:compileDebugAndroidTestKotlin', '--console=plain'].join(' ');
+    const unitOnly = `${common} --console=plain`;
+    const markers = ['STEP10_MARKER_FAIL', 'STEP10B_MARKER_UNIT', 'STEP14_MARKER_PASS_NEW'];
+    const execRounds: number[] = [];
+    let currentRound = 0;
+
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, _args: any) => {
+        execRounds.push(currentRound);
+        return markers[execRounds.length - 1] ?? `UNEXPECTED_${execRounds.length}`;
+      },
+    };
+
+    const appendModelToolCard = (blockId: string, description: string, command: string) => {
+      const response = document.createElement('model-response');
+      const pre = document.createElement('pre');
+      pre.setAttribute('data-block-id', blockId);
+      pre.textContent = [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+        JSON.stringify({ type: 'description', text: description }),
+        JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+        JSON.stringify({ type: 'parameter', key: 'command', value: command }),
+        JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+      ].join('\n');
+      response.appendChild(pre);
+      document.body.appendChild(response);
+      return { response, pre };
+    };
+
+    const appendSentUserResultTurn = (sentText: string) => {
+      const uq = document.createElement('user-query');
+      const qc = document.createElement('div');
+      qc.className = 'query-content';
+      qc.textContent = sentText;
+      uq.appendChild(qc);
+      document.body.appendChild(uq);
+      renderFunctionResult(qc, { current: false });
+    };
+
+    // Round 1 (Step 10): user submits via Enter
+    currentRound = 1;
+    page.editor.textContent = 'Run Step 10';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+    appendSentUserResultTurn('Run Step 10');
+
+    const round1 = appendModelToolCard('step-10-card', '使用内置 JDK 17 运行 androidApp 宿主单测并编译 DebugAndroidTest', withCompile);
+    assert(renderFunctionCall(round1.pre, { current: false }) === true, 'Step 10 card must render');
+
+    const waitRound1 = Date.now() + 4000;
+    while (Date.now() < waitRound1 && page.sentMessages.length < 1) await sleep(50);
+    assert(page.sentMessages.length === 1, `Step 10 must auto-submit once, got ${page.sentMessages.length}`);
+    assert(page.sentMessages[0].includes('STEP10_MARKER_FAIL'), `Step 10 submit missing marker: ${page.sentMessages[0]}`);
+    appendSentUserResultTurn(page.sentMessages[0]);
+
+    // Round 2 (Step 10b): triggered directly by Round 1 auto-submit
+    currentRound = 2;
+    const round2 = appendModelToolCard('step-10b-card', '执行 androidApp 宿主单测（利用已有缓存加速）', unitOnly);
+    assert(renderFunctionCall(round2.pre, { current: false }) === true, 'Step 10b card must render');
+
+    const waitRound2 = Date.now() + 4000;
+    while (Date.now() < waitRound2 && page.sentMessages.length < 2) await sleep(50);
+    assert(page.sentMessages.length === 2, `Step 10b must auto-submit once, got ${page.sentMessages.length}`);
+    assert(page.sentMessages[1].includes('STEP10B_MARKER_UNIT'), `Step 10b submit missing marker: ${page.sentMessages[1]}`);
+    appendSentUserResultTurn(page.sentMessages[1]);
+
+    // Confirm Step 10 history remains in localStorage before Step 14
+    const withCompileSig = generateContentSignature('webcodex.run_shell', { project: '~p1', command: withCompile });
+    assert(
+      getPreviousExecution('webcodex.run_shell', '1', withCompileSig) !== null,
+      'localStorage history from Step 10 must be preserved before Step 14',
+    );
+
+    // Round 3 (Step 14): identical command + project + call_id=1 as Step 10, triggered by Round 2 auto-submit
+    currentRound = 3;
+    const round3 = appendModelToolCard('step-14-card', '运行 androidApp 宿主单测并编译 DebugAndroidTest', withCompile);
+    assert(renderFunctionCall(round3.pre, { current: false }) === true, 'Step 14 card must render');
+
+    const waitRound3 = Date.now() + 4000;
+    while (Date.now() < waitRound3 && page.sentMessages.length < 3) await sleep(50);
+    await sleep(200);
+
+    const perRoundCounts = [1, 2, 3].map(r => execRounds.filter(x => x === r).length);
+    assert(
+      perRoundCounts.join(',') === '1,1,1',
+      `Expected per-round auto-executions 1,1,1, got ${perRoundCounts.join(',')} (total=${execRounds.length})`,
+    );
+    assert(page.sentMessages.length === 3, `Expected 3 auto-submits across rounds, got ${page.sentMessages.length}`);
+    assert(
+      page.sentMessages[2].includes('STEP14_MARKER_PASS_NEW') && !page.sentMessages[2].includes('STEP10_MARKER_FAIL'),
+      `Step 14 must send new marker without old marker: ${page.sentMessages[2]}`,
+    );
+    const step14Card = round3.response.querySelector('.function-block');
+    assert(
+      step14Card?.querySelector('.function-history-panel') !== null &&
+        step14Card?.querySelector('.function-reexecute-button') !== null,
+      'Step 14 card must preserve Last run / Run again history panel',
+    );
+    void adapter;
+  });
+
+  // Test 31: Same-turn duplicate render/remount deduplication + two distinct call_ids in one reply (single & multi-card)
+  await runTest('Gemini dedupes duplicate render/remount within same turn while running two distinct call_ids in one reply', async () => {
+    window.__setMockPath('/app/fg-dedupe-and-multi');
+    const page = mountGeminiDom();
+    const adapter = setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: {
+        ...state.preferences,
+        autoExecute: true,
+        autoInsert: true,
+        autoSubmit: true,
+        autoExecuteDelay: 0.4,
+        autoInsertDelay: 0,
+        autoSubmitDelay: 0,
+      },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+
+    const dispatchedCalls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        const marker = `${args?.command ?? ''}`;
+        dispatchedCalls.push(marker);
+        return `out:${marker}`;
+      },
+    };
+
+    // Part 1: Duplicate render + remount inside same <model-response> -> executes once & submits once
+    page.editor.textContent = 'Run once in turn 1';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const resp1 = document.createElement('model-response');
+    const preA = document.createElement('pre');
+    preA.setAttribute('data-block-id', 'dup-a');
+    preA.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'echo same-cmd' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+    ].join('\n');
+    resp1.appendChild(preA);
+    document.body.appendChild(resp1);
+
+    assert(renderFunctionCall(preA, { current: false }) === true, 'dup-a must render');
+    renderFunctionCall(preA, { current: false });
+
+    await sleep(100);
+    resp1.querySelector('.function-block[data-block-id="dup-a"]')?.remove();
+    preA.remove();
+    const preB = document.createElement('pre');
+    preB.setAttribute('data-block-id', 'dup-b');
+    preB.textContent = preA.textContent;
+    resp1.appendChild(preB);
+    renderFunctionCall(preB, { current: false });
+
+    const waitPart1 = Date.now() + 4000;
+    while (Date.now() < waitPart1 && page.sentMessages.length < 1) await sleep(50);
+    assert(page.sentMessages.length === 1, `Part 1 must auto-submit once, got ${page.sentMessages.length}`);
+    assert(dispatchedCalls.length === 1, `Part 1 must execute once despite remount, got ${dispatchedCalls.length}`);
+
+    // Remount a 3rd card with the same call_id inside the completed resp1 -> still 1 execution total
+    const preC = document.createElement('pre');
+    preC.setAttribute('data-block-id', 'dup-c');
+    preC.textContent = preA.textContent;
+    resp1.appendChild(preC);
+    renderFunctionCall(preC, { current: false });
+    await sleep(1100);
+    assert(dispatchedCalls.length === 1, `Remounting call_id=1 in completed response must stay at 1 execution, got ${dispatchedCalls.length}`);
+    assert(page.sentMessages.length === 1, `Remounting must not trigger extra submit, got ${page.sentMessages.length}`);
+
+    // Part 2: New turn with multi-call JSONL (renderCard) containing call_id=1 (reusing echo same-cmd) and call_id=2
+    const uq1 = document.createElement('user-query');
+    uq1.textContent = page.sentMessages[0];
+    document.body.appendChild(uq1);
+
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoExecuteDelay: 0 },
+    }));
+    await automationService.updateAutomationStateOnWindow();
+
+    const resp2 = document.createElement('model-response');
+    const preMulti = document.createElement('pre');
+    preMulti.setAttribute('data-block-id', 'multi-same-turn');
+    preMulti.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'echo same-cmd' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 2 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'echo second-call' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 2 }),
+    ].join('\n');
+    resp2.appendChild(preMulti);
+    document.body.appendChild(resp2);
+
+    assert(renderFunctionCall(preMulti, { current: false }) === true, 'Multi-call block must render');
+
+    const waitPart2 = Date.now() + 5000;
+    while (Date.now() < waitPart2 && page.sentMessages.length < 2) await sleep(50);
+    await sleep(200);
+    assert(dispatchedCalls.length === 3, `Expected 1 + 2 = 3 total executions, got ${dispatchedCalls.length}`);
+    assert(page.sentMessages.length === 2, `Expected 2 total submits (1 coalesced for multi-call), got ${page.sentMessages.length}`);
+    assert(
+      page.sentMessages[1].includes('out:echo same-cmd') && page.sentMessages[1].includes('out:echo second-call'),
+      `Coalesced reply must contain both outputs: ${page.sentMessages[1]}`,
+    );
+    void adapter;
+  });
+
+  // Test 32: Switching conversation during autoExecuteDelay never clicks a same-name/same-call_id card in target chat
+  await runTest('Gemini conversation switch during autoExecuteDelay cancels old timer instead of clicking new chat card', async () => {
+    window.__setMockPath('/app/chat-switch-a');
+    mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: {
+        ...state.preferences,
+        autoExecute: true,
+        autoInsert: true,
+        autoSubmit: true,
+        autoExecuteDelay: 0.7,
+        autoInsertDelay: 0,
+        autoSubmitDelay: 0,
+      },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+
+    let execCount = 0;
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async () => {
+        execCount++;
+        return 'should-not-run';
+      },
+    };
+
+    notifyGeminiSubmission();
+    const respA = document.createElement('model-response');
+    const preA = document.createElement('pre');
+    preA.setAttribute('data-block-id', 'switch-shared-id');
+    preA.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'echo cmd' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+    ].join('\n');
+    respA.appendChild(preA);
+    document.body.appendChild(respA);
+    assert(renderFunctionCall(preA, { current: false }) === true, 'Chat A card must render');
+
+    // Switch to Chat B during Chat A's 700ms+ autoExecuteDelay and render an identically named/id'd card
+    await sleep(150);
+    respA.remove();
+    window.__setMockPath('/app/chat-switch-b');
+    const respB = document.createElement('model-response');
+    const preB = document.createElement('pre');
+    preB.setAttribute('data-block-id', 'switch-shared-id');
+    preB.textContent = preA.textContent;
+    respB.appendChild(preB);
+    document.body.appendChild(respB);
+    renderFunctionCall(preB, { current: false });
+
+    await sleep(1400);
+    assert(execCount === 0, `Chat A timer must not execute Chat B card, got ${execCount}`);
+
+    // Even if Chat C is armed manually (with autoExecute OFF), an old timer from Chat B/A must not click Chat C's card
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoExecute: true, autoExecuteDelay: 0.7 },
+    }));
+    await automationService.updateAutomationStateOnWindow();
+    notifyGeminiSubmission();
+    const preB2 = document.createElement('pre');
+    preB2.setAttribute('data-block-id', 'switch-c-id');
+    preB2.textContent = preA.textContent;
+    respB.appendChild(preB2);
+    assert(renderFunctionCall(preB2, { current: false }) === true, 'Chat B2 card must render');
+
+    await sleep(150);
+    respB.remove();
+    window.__setMockPath('/app/chat-switch-c');
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoExecute: false, autoDiscovery: false },
+    }));
+    await automationService.updateAutomationStateOnWindow();
+    notifyGeminiSubmission();
+    const respC = document.createElement('model-response');
+    const preC = document.createElement('pre');
+    preC.setAttribute('data-block-id', 'switch-c-id');
+    preC.textContent = preA.textContent;
+    respC.appendChild(preC);
+    document.body.appendChild(respC);
+    renderFunctionCall(preC, { current: false });
+
+    await sleep(1400);
+    assert(execCount === 0, `Old timer must not click armed Chat C card when Chat C has autoExecute=false, got ${execCount}`);
+  });
+
+  // Test 33: Manual Run during autoExecuteDelay cancels pending auto-exec even across remount, while deliberate second manual Run works
+  await runTest('Gemini manual Run during autoExecuteDelay cancels pending auto-exec across remount while allowing second manual Run', async () => {
+    window.__setMockPath('/app/fg-manual-preempt');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: {
+        ...state.preferences,
+        autoExecute: true,
+        autoInsert: true,
+        autoSubmit: true,
+        autoExecuteDelay: 0.8,
+        autoInsertDelay: 0,
+        autoSubmitDelay: 0,
+      },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+
+    let execCount = 0;
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async () => {
+        execCount++;
+        return `manual-res-${execCount}`;
+      },
+    };
+
+    page.editor.textContent = 'Run manually first';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const resp = document.createElement('model-response');
+    const pre1 = document.createElement('pre');
+    pre1.setAttribute('data-block-id', 'manual-preempt-1');
+    pre1.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'echo manual' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+    ].join('\n');
+    resp.appendChild(pre1);
+    document.body.appendChild(resp);
+    assert(renderFunctionCall(pre1, { current: false }) === true, 'Initial card must render');
+
+    // Manual Run at ~150ms during 800ms autoExecuteDelay
+    await sleep(150);
+    const btn1 = resp.querySelector<HTMLButtonElement>('.function-block[data-block-id="manual-preempt-1"] .execute-button');
+    assert(btn1 !== null, 'Run button must exist');
+    btn1!.click();
+
+    // Wait briefly so manual call resolves, then verify remounting a replacement card before timer would have elapsed does NOT auto-execute
+    await sleep(50);
+    resp.querySelector('.function-block[data-block-id="manual-preempt-1"]')?.remove();
+    pre1.remove();
+    const pre2 = document.createElement('pre');
+    pre2.setAttribute('data-block-id', 'manual-preempt-2');
+    pre2.textContent = pre1.textContent;
+    resp.appendChild(pre2);
+    renderFunctionCall(pre2, { current: false });
+
+    const waitSend1 = Date.now() + 3000;
+    while (Date.now() < waitSend1 && page.sentMessages.length < 1) await sleep(50);
+    await sleep(1400);
+    assert(execCount === 1, `Pending auto-exec and remount must stay cancelled after manual Run, got ${execCount}`);
+    assert(page.sentMessages.length === 1, `Expected 1 submit from manual Run, got ${page.sentMessages.length}`);
+
+    // Deliberate second manual click on remounted card still works
+    const btn2 = resp.querySelector<HTMLButtonElement>('.function-block[data-block-id="manual-preempt-2"] .execute-button');
+    assert(btn2 !== null, 'Remounted card Run button must exist');
+    btn2!.click();
+    await sleep(80);
+    assert(execCount === 2, `Second deliberate manual Run must execute, got ${execCount}`);
+  });
+
+  // Test 34 (P1): Remounting previous complete model-response before new user-query mounts must not steal next turn's call_id=1
+  await runTest('Gemini ignores remounted previous reply before new user-query and still runs next turn call_id=1', async () => {
+    window.__setMockPath('/app/fg-p1-remount-steal');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+
+    const markers = ['OLD_MARKER', 'NEW_MARKER', 'THIRD_MARKER'];
+    const executedCommands: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        executedCommands.push(String(args?.command ?? ''));
+        return markers[executedCommands.length - 1] ?? `EXTRA_${executedCommands.length}`;
+      },
+    };
+
+    const makeCallPre = (blockId: string, command: string) => {
+      const pre = document.createElement('pre');
+      pre.setAttribute('data-block-id', blockId);
+      pre.textContent = [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+        JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+        JSON.stringify({ type: 'parameter', key: 'command', value: command }),
+        JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+      ].join('\n');
+      return pre;
+    };
+
+    // Round 1
+    page.editor.textContent = 'Run old command';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+    const uq1 = document.createElement('user-query');
+    uq1.textContent = 'Run old command';
+    const mr1 = document.createElement('model-response');
+    const pre1 = makeCallPre('p1-r1', 'cmd-old');
+    mr1.appendChild(pre1);
+    document.body.append(uq1, mr1);
+    assert(renderFunctionCall(pre1, { current: false }) === true, 'Round 1 card must render');
+
+    const waitR1 = Date.now() + 4000;
+    while (Date.now() < waitR1 && page.sentMessages.length < 1) await sleep(50);
+    assert(page.sentMessages.length === 1 && page.sentMessages[0].includes('OLD_MARKER'), 'Round 1 must execute and send OLD_MARKER once');
+    assert(executedCommands.length === 1, `Expected 1 execution after Round 1, got ${executedCommands.length}`);
+
+    // Gemini remounts previous complete mr1 BEFORE uq2 appears (immediately after Round 1 auto-submit armed Round 2)
+    mr1.remove();
+    const mr1Remount = document.createElement('model-response');
+    const pre1Remount = makeCallPre('p1-r1-remount', 'cmd-old');
+    mr1Remount.appendChild(pre1Remount);
+    document.body.appendChild(mr1Remount);
+    assert(renderFunctionCall(pre1Remount, { current: false }) === true, 'Remounted card may render visually');
+
+    await sleep(1200);
+    assert(
+      executedCommands.length === 1 && page.sentMessages.length === 1,
+      `Remounted previous reply must NOT re-execute or steal Round 2, got execs=${executedCommands.length}, sends=${page.sentMessages.length}`,
+    );
+
+    // Mount Round 2 user-query (folded tool result) + new model-response reusing call_id=1
+    const uq2 = document.createElement('user-query');
+    const qc2 = document.createElement('div');
+    qc2.className = 'query-content';
+    qc2.textContent = page.sentMessages[0];
+    uq2.appendChild(qc2);
+    document.body.appendChild(uq2);
+    renderFunctionResult(qc2, { current: false });
+
+    const mr2 = document.createElement('model-response');
+    const pre2 = makeCallPre('p1-r2', 'cmd-new');
+    mr2.appendChild(pre2);
+    document.body.appendChild(mr2);
+    assert(renderFunctionCall(pre2, { current: false }) === true, 'Round 2 card must render');
+
+    const waitR2 = Date.now() + 4000;
+    while (Date.now() < waitR2 && page.sentMessages.length < 2) await sleep(50);
+    assert(
+      executedCommands.length === 2 && executedCommands[1] === 'cmd-new',
+      `Round 2 new command must execute once, got ${JSON.stringify(executedCommands)}`,
+    );
+    assert(
+      page.sentMessages.length === 2 && page.sentMessages[1].includes('NEW_MARKER'),
+      `Round 2 must auto-submit NEW_MARKER once, got ${JSON.stringify(page.sentMessages)}`,
+    );
+
+    // Full-turn DOM replacement (both uq2 and mr2 replaced before uq3 mounts) must also be ignored
+    uq2.remove();
+    mr2.remove();
+    const uq2Fresh = document.createElement('user-query');
+    uq2Fresh.innerHTML = uq2.innerHTML;
+    const mr2Remount = document.createElement('model-response');
+    const pre2Remount = makeCallPre('p1-r2-remount', 'cmd-new');
+    mr2Remount.appendChild(pre2Remount);
+    document.body.append(uq2Fresh, mr2Remount);
+    assert(renderFunctionCall(pre2Remount, { current: false }) === true, 'Full-turn remount card may render visually');
+
+    await sleep(1200);
+    assert(
+      executedCommands.length === 2 && page.sentMessages.length === 2,
+      `Full-turn DOM replacement before uq3 must not re-execute or steal Round 3, got execs=${executedCommands.length}, sends=${page.sentMessages.length}`,
+    );
+
+    // Mount Round 3 uq3 + mr3 with call_id=1 -> executes cleanly and sends THIRD_MARKER
+    const uq3 = document.createElement('user-query');
+    const qc3 = document.createElement('div');
+    qc3.className = 'query-content';
+    qc3.textContent = page.sentMessages[1];
+    uq3.appendChild(qc3);
+    document.body.appendChild(uq3);
+    renderFunctionResult(qc3, { current: false });
+
+    const mr3 = document.createElement('model-response');
+    const pre3 = makeCallPre('p1-r3', 'cmd-third');
+    mr3.appendChild(pre3);
+    document.body.appendChild(mr3);
+    assert(renderFunctionCall(pre3, { current: false }) === true, 'Round 3 card must render');
+
+    const waitR3 = Date.now() + 4000;
+    while (Date.now() < waitR3 && page.sentMessages.length < 3) await sleep(50);
+    assert(
+      executedCommands.length === 3 && executedCommands[2] === 'cmd-third',
+      `Round 3 must execute cmd-third, got ${JSON.stringify(executedCommands)}`,
+    );
+    assert(
+      page.sentMessages.length === 3 && page.sentMessages[2].includes('THIRD_MARKER'),
+      `Round 3 must submit THIRD_MARKER, got ${JSON.stringify(page.sentMessages)}`,
+    );
+  });
+
+  // Test 35 (P2): Regenerating a Gemini response gives the regenerated reply a fresh turn identity even when reusing call_id=1
+  await runTest('Gemini regenerated response gets fresh turn identity across new element, in-place, and explicit Redo click with call_id=1', async () => {
+    window.__setMockPath('/app/fg-p2-regenerate');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: {
+        ...state.preferences,
+        autoExecute: true,
+        autoInsert: false,
+        autoSubmit: false,
+        autoExecuteDelay: 0,
+      },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+
+    const executedCommands: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        executedCommands.push(String(args?.command ?? ''));
+        return `ok:${args?.command ?? ''}`;
+      },
+    };
+
+    const makeCallText = (command: string, complete: boolean) => {
+      const lines = [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+        JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+        JSON.stringify({ type: 'parameter', key: 'command', value: command }),
+      ];
+      if (complete) lines.push(JSON.stringify({ type: 'function_call_end', call_id: 1 }));
+      return lines.join('\n');
+    };
+
+    // Initial turn: cmd-v1 with call_id=1
+    page.editor.textContent = 'Run initial command';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+    const uq1 = document.createElement('user-query');
+    uq1.textContent = 'Run initial command';
+    const mr1 = document.createElement('model-response');
+    const pre1 = document.createElement('pre');
+    pre1.setAttribute('data-block-id', 'p2-v1');
+    pre1.textContent = makeCallText('cmd-v1', true);
+    mr1.appendChild(pre1);
+    document.body.append(uq1, mr1);
+    assert(renderFunctionCall(pre1, { current: false }) === true, 'v1 card must render');
+
+    const wait1 = Date.now() + 3000;
+    while (Date.now() < wait1 && executedCommands.length < 1) await sleep(50);
+    assert(executedCommands.length === 1 && executedCommands[0] === 'cmd-v1', `Expected cmd-v1 execution, got ${JSON.stringify(executedCommands)}`);
+
+    // Variant A: Regenerate replaces mr1 with a new <model-response> streaming cmd-v2 (Stop visible, no button click)
+    page.setStop(true);
+    mr1.remove();
+    const mrRegenA = document.createElement('model-response');
+    const pre2 = document.createElement('pre');
+    pre2.setAttribute('data-block-id', 'p2-v2');
+    pre2.textContent = makeCallText('cmd-v2', false);
+    mrRegenA.appendChild(pre2);
+    document.body.appendChild(mrRegenA);
+    assert(renderFunctionCall(pre2, { current: false }) === true, 'v2 streaming card must render');
+    pre2.textContent = makeCallText('cmd-v2', true);
+    page.setStop(false);
+    assert(renderFunctionCall(pre2, { current: false }) === true, 'v2 complete card must render');
+
+    const wait2 = Date.now() + 3000;
+    while (Date.now() < wait2 && executedCommands.length < 2) await sleep(50);
+    assert(
+      executedCommands.length === 2 && executedCommands[1] === 'cmd-v2',
+      `Variant A regenerate must execute cmd-v2 with call_id=1, got ${JSON.stringify(executedCommands)}`,
+    );
+
+    // Variant B: In-place regenerate inside the same mrRegenA (removing old card/pre and streaming cmd-v3, Stop visible)
+    page.setStop(true);
+    mrRegenA.querySelector('.function-block[data-block-id="p2-v2"]')?.remove();
+    pre2.remove();
+    const pre3 = document.createElement('pre');
+    pre3.setAttribute('data-block-id', 'p2-v3');
+    pre3.textContent = makeCallText('cmd-v3', false);
+    mrRegenA.appendChild(pre3);
+    assert(renderFunctionCall(pre3, { current: false }) === true, 'v3 streaming card must render');
+    pre3.textContent = makeCallText('cmd-v3', true);
+    page.setStop(false);
+    assert(renderFunctionCall(pre3, { current: false }) === true, 'v3 complete card must render');
+
+    const wait3 = Date.now() + 3000;
+    while (Date.now() < wait3 && executedCommands.length < 3) await sleep(50);
+    assert(
+      executedCommands.length === 3 && executedCommands[2] === 'cmd-v3',
+      `Variant B in-place regenerate must execute cmd-v3 with call_id=1, got ${JSON.stringify(executedCommands)}`,
+    );
+
+    // Variant C: Explicit Redo button click followed by already-complete mrRegenC (cmd-v4, call_id=1),
+    // and confirm a subsequent non-regen complete remount of mrRegenC does NOT run again.
+    const redoBtn = document.createElement('button');
+    redoBtn.type = 'button';
+    redoBtn.setAttribute('aria-label', 'Redo');
+    redoBtn.textContent = 'Redo';
+    mrRegenA.appendChild(redoBtn);
+    redoBtn.click();
+
+    mrRegenA.remove();
+    const mrRegenC = document.createElement('model-response');
+    const pre4 = document.createElement('pre');
+    pre4.setAttribute('data-block-id', 'p2-v4');
+    pre4.textContent = makeCallText('cmd-v4', true);
+    mrRegenC.appendChild(pre4);
+    document.body.appendChild(mrRegenC);
+    assert(renderFunctionCall(pre4, { current: false }) === true, 'v4 complete card after Redo click must render');
+
+    const wait4 = Date.now() + 3000;
+    while (Date.now() < wait4 && executedCommands.length < 4) await sleep(50);
+    assert(
+      executedCommands.length === 4 && executedCommands[3] === 'cmd-v4',
+      `Variant C explicit Redo click must execute cmd-v4 with call_id=1, got ${JSON.stringify(executedCommands)}`,
+    );
+
+    mrRegenC.remove();
+    const mrRegenCRemount = document.createElement('model-response');
+    const pre4Remount = document.createElement('pre');
+    pre4Remount.setAttribute('data-block-id', 'p2-v4-remount');
+    pre4Remount.textContent = makeCallText('cmd-v4', true);
+    mrRegenCRemount.appendChild(pre4Remount);
+    document.body.appendChild(mrRegenCRemount);
+    renderFunctionCall(pre4Remount, { current: false });
+    await sleep(1100);
+    assert(
+      executedCommands.length === 4,
+      `Subsequent complete remount after Variant C must stay at 4 executions, got ${executedCommands.length}`,
+    );
+  });
+
+  // Test 36 (Review P1 via direct DOM observer): Same-reply partial->complete redraw without Stop or Redo must NOT re-execute
+  await runTest('Gemini direct observer does not re-execute same-reply partial-to-complete redraw when Stop/Redo are absent', async () => {
+    window.__setMockPath('/app/fg-observer-redraw-p1');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        const marker = String(args?.command ?? '');
+        calls.push(marker);
+        return `res:${marker}`;
+      },
+    };
+
+    const makeCallText = (command: string, complete: boolean) => {
+      const lines = [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+        JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+        JSON.stringify({ type: 'parameter', key: 'command', value: command }),
+      ];
+      if (complete) lines.push(JSON.stringify({ type: 'function_call_end', call_id: 1 }));
+      return lines.join('\n');
+    };
+
+    page.editor.textContent = 'Run once and redraw';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const uq1 = document.createElement('user-query');
+    uq1.textContent = 'Run once and redraw';
+    const mr1 = document.createElement('model-response');
+    mr1.id = 'resp-1';
+    const pre1 = document.createElement('pre');
+    pre1.textContent = makeCallText('first-marker', true);
+    mr1.appendChild(pre1);
+    document.body.append(uq1, mr1);
+
+    const waitExec1 = Date.now() + 3000;
+    while (Date.now() < waitExec1 && calls.length < 1) await sleep(30);
+    assert(calls.length === 1 && calls[0] === 'first-marker', `Expected 1 initial execution, got ${JSON.stringify(calls)}`);
+
+    // Before auto-submit fires, redraw inside same mr1 (partial -> complete) with NO Stop and NO Redo
+    mr1.querySelectorAll('.function-block, pre').forEach(el => el.remove());
+    const preRedraw = document.createElement('pre');
+    preRedraw.textContent = makeCallText('first-marker', false);
+    mr1.appendChild(preRedraw);
+    await sleep(60);
+    preRedraw.textContent = makeCallText('first-marker', true);
+
+    const waitSend = Date.now() + 4000;
+    while (Date.now() < waitSend && page.sentMessages.length < 1) await sleep(50);
+    await sleep(1200);
+
+    const resultBlocks = (page.sentMessages[0]?.match(/<function_result\b/g) || []).length;
+    assert(
+      calls.length === 1 && calls[0] === 'first-marker',
+      `Same-reply partial->complete redraw must NOT re-execute, got calls=${JSON.stringify(calls)}`,
+    );
+    assert(
+      page.sentMessages.length === 1 && resultBlocks === 1,
+      `Expected 1 auto-submit with 1 result block, got sent=${page.sentMessages.length}, resultBlocks=${resultBlocks}`,
+    );
+  });
+
+  // Test 37 (Review P2 via direct DOM observer): Explicit Redo click with in-place streaming update on same model-response executes new command
+  await runTest('Gemini direct observer executes in-place streaming update inside same model-response after explicit Redo click', async () => {
+    window.__setMockPath('/app/fg-observer-redo-inplace-p2');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoExecute: true, autoInsert: false, autoSubmit: false, autoExecuteDelay: 0 },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        const marker = String(args?.command ?? '');
+        calls.push(marker);
+        return `ok:${marker}`;
+      },
+    };
+
+    const makeCallText = (command: string, complete: boolean) => {
+      const lines = [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+        JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+        JSON.stringify({ type: 'parameter', key: 'command', value: command }),
+      ];
+      if (complete) lines.push(JSON.stringify({ type: 'function_call_end', call_id: 1 }));
+      return lines.join('\n');
+    };
+
+    page.editor.textContent = 'Run initial';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const uq1 = document.createElement('user-query');
+    uq1.textContent = 'Run initial';
+    const mr1 = document.createElement('model-response');
+    mr1.id = 'resp-1';
+    const pre1 = document.createElement('pre');
+    pre1.textContent = makeCallText('first-marker', true);
+    mr1.appendChild(pre1);
+    document.body.append(uq1, mr1);
+
+    const wait1 = Date.now() + 3000;
+    while (Date.now() < wait1 && calls.length < 1) await sleep(30);
+    assert(calls.length === 1 && calls[0] === 'first-marker', `Expected first-marker execution, got ${JSON.stringify(calls)}`);
+
+    // Explicit Redo click, keeping the same mr1 node in DOM and streaming a different command in place
+    const redoBtn = document.createElement('button');
+    redoBtn.type = 'button';
+    redoBtn.setAttribute('aria-label', 'Redo');
+    redoBtn.textContent = 'Redo';
+    mr1.appendChild(redoBtn);
+    redoBtn.click();
+
+    mr1.querySelectorAll('.function-block, pre').forEach(el => el.remove());
+    const pre2 = document.createElement('pre');
+    pre2.textContent = makeCallText('second-marker', false);
+    mr1.appendChild(pre2);
+    await sleep(60);
+    pre2.textContent = makeCallText('second-marker', true);
+
+    const wait2 = Date.now() + 3000;
+    while (Date.now() < wait2 && calls.length < 2) await sleep(50);
+    assert(
+      calls.length === 2 && calls[1] === 'second-marker',
+      `In-place regenerate after explicit Redo must execute second-marker, got ${JSON.stringify(calls)}`,
+    );
+  });
+
+  // Test 38 (Review P2 via direct DOM observer): New response with independent ID mounting BEFORE its user-query executes
+  await runTest('Gemini direct observer executes newly identified model-response even when mounted before its user-query', async () => {
+    window.__setMockPath('/app/fg-observer-early-reply-p2');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoExecute: true, autoInsert: false, autoSubmit: false, autoExecuteDelay: 0 },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        const marker = String(args?.command ?? '');
+        calls.push(marker);
+        return `ok:${marker}`;
+      },
+    };
+
+    const makeCallText = (command: string) =>
+      [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+        JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+        JSON.stringify({ type: 'parameter', key: 'command', value: command }),
+        JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+      ].join('\n');
+
+    // Round 1
+    page.editor.textContent = 'First turn prompt';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const uq1 = document.createElement('user-query');
+    uq1.textContent = 'First turn prompt';
+    const mr1 = document.createElement('model-response');
+    mr1.id = 'resp-1';
+    const pre1 = document.createElement('pre');
+    pre1.textContent = makeCallText('first-marker');
+    mr1.appendChild(pre1);
+    document.body.append(uq1, mr1);
+
+    const wait1 = Date.now() + 3000;
+    while (Date.now() < wait1 && calls.length < 1) await sleep(30);
+    assert(calls.length === 1 && calls[0] === 'first-marker', `Expected first-marker, got ${JSON.stringify(calls)}`);
+
+    // Round 2: submit via Enter, mount new resp-2 BEFORE uq2 arrives, then mount uq2 between mr1 and mr2
+    page.editor.textContent = 'Second turn prompt';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const mr2 = document.createElement('model-response');
+    mr2.id = 'resp-2';
+    const pre2 = document.createElement('pre');
+    pre2.textContent = makeCallText('second-marker');
+    mr2.appendChild(pre2);
+    document.body.appendChild(mr2);
+
+    await sleep(100);
+    const uq2 = document.createElement('user-query');
+    uq2.textContent = 'Second turn prompt';
+    document.body.insertBefore(uq2, mr2);
+
+    const wait2 = Date.now() + 3000;
+    while (Date.now() < wait2 && calls.length < 2) await sleep(50);
+    assert(
+      calls.length === 2 && calls[1] === 'second-marker',
+      `New identified reply mounting before user-query must execute second-marker, got ${JSON.stringify(calls)}`,
+    );
+  });
+
+  // Test 39 (Review P2 via direct DOM observer): Repeating identical prompt text when previous turn DOM is removed still executes new response with independent ID
+  await runTest('Gemini direct observer executes second turn when prompt text repeats after prior turn nodes are removed', async () => {
+    window.__setMockPath('/app/fg-observer-repeat-prompt-p2');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoExecute: true, autoInsert: false, autoSubmit: false, autoExecuteDelay: 0 },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        const marker = String(args?.command ?? '');
+        calls.push(marker);
+        return `ok:${marker}`;
+      },
+    };
+
+    const makeCallText = (command: string) =>
+      [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+        JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+        JSON.stringify({ type: 'parameter', key: 'command', value: command }),
+        JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+      ].join('\n');
+
+    // Round 1: "继续"
+    page.editor.textContent = '继续';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const uq1 = document.createElement('user-query');
+    uq1.textContent = '继续';
+    const mr1 = document.createElement('model-response');
+    mr1.id = 'resp-1';
+    const pre1 = document.createElement('pre');
+    pre1.textContent = makeCallText('first-marker');
+    mr1.appendChild(pre1);
+    document.body.append(uq1, mr1);
+
+    const wait1 = Date.now() + 3000;
+    while (Date.now() < wait1 && calls.length < 1) await sleep(30);
+    assert(calls.length === 1 && calls[0] === 'first-marker', `Expected first-marker, got ${JSON.stringify(calls)}`);
+
+    // Round 2: identical "继续", prior turn DOM removed, new response has independent id="resp-2"
+    page.editor.textContent = '继续';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    uq1.remove();
+    mr1.remove();
+    const uq2 = document.createElement('user-query');
+    uq2.textContent = '继续';
+    const mr2 = document.createElement('model-response');
+    mr2.id = 'resp-2';
+    const pre2 = document.createElement('pre');
+    pre2.textContent = makeCallText('second-marker');
+    mr2.appendChild(pre2);
+    document.body.append(uq2, mr2);
+
+    const wait2 = Date.now() + 3000;
+    while (Date.now() < wait2 && calls.length < 2) await sleep(50);
+    assert(
+      calls.length === 2 && calls[1] === 'second-marker',
+      `Repeated prompt text with independent resp-2 must execute second-marker, got ${JSON.stringify(calls)}`,
+    );
+  });
+
+  // Test 40 (Review4 P1 — ongoing-redraw): Redrawing inside same reply while Stop stays visible must NOT re-execute or send 2 results
+  await runTest('Gemini direct observer does not re-execute same-reply redraw while Stop stays continuously visible', async () => {
+    window.__setMockPath('/app/fg-review4-ongoing-redraw');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        const marker = String(args?.command ?? '');
+        calls.push(marker);
+        return `res:${marker}`;
+      },
+    };
+
+    const makeCallText = (command: string, complete: boolean) => {
+      const lines = [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+        JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+        JSON.stringify({ type: 'parameter', key: 'command', value: command }),
+      ];
+      if (complete) lines.push(JSON.stringify({ type: 'function_call_end', call_id: 1 }));
+      return lines.join('\n');
+    };
+
+    page.editor.textContent = 'Ongoing Stop redraw';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    // Stop remains visible continuously throughout Turn 1 completion and subsequent redraw
+    page.setStop(true);
+    const uq1 = document.createElement('user-query');
+    uq1.textContent = 'Ongoing Stop redraw';
+    const mr1 = document.createElement('model-response');
+    mr1.id = 'resp-ongoing-1';
+    const pre1 = document.createElement('pre');
+    pre1.textContent = makeCallText('first-marker', true);
+    mr1.appendChild(pre1);
+    document.body.append(uq1, mr1);
+
+    const waitExec1 = Date.now() + 3000;
+    while (Date.now() < waitExec1 && calls.length < 1) await sleep(30);
+    assert(calls.length === 1 && calls[0] === 'first-marker', `Expected 1 initial execution, got ${JSON.stringify(calls)}`);
+
+    // Stop is STILL visible; Gemini redraws card partial -> complete inside mr1
+    mr1.querySelectorAll('.function-block, pre').forEach(el => el.remove());
+    const preRedraw = document.createElement('pre');
+    preRedraw.textContent = makeCallText('first-marker', false);
+    mr1.appendChild(preRedraw);
+    await sleep(60);
+    preRedraw.textContent = makeCallText('first-marker', true);
+    await sleep(800);
+
+    // Generation finishes and Stop clears
+    page.setStop(false);
+    const waitSend = Date.now() + 4000;
+    while (Date.now() < waitSend && page.sentMessages.length < 1) await sleep(50);
+    await sleep(800);
+
+    const resultBlocks = (page.sentMessages[0]?.match(/<function_result\b/g) || []).length;
+    assert(
+      calls.length === 1 && calls[0] === 'first-marker',
+      `Ongoing-Stop redraw must NOT re-execute, got calls=${JSON.stringify(calls)}`,
+    );
+    assert(
+      page.sentMessages.length === 1 && resultBlocks === 1,
+      `Expected 1 auto-submit with 1 result block, got sent=${page.sentMessages.length}, resultBlocks=${resultBlocks}`,
+    );
+  });
+
+  // Test 41 (Review4 P1 — late-history-id & history-stable-parent): Remounting old reply with late ID or inside stable parent wrapper must stay blocked while new turn runs
+  await runTest('Gemini direct observer blocks remounted history gaining late ID or keeping outer wrapper ID while executing next turn', async () => {
+    window.__setMockPath('/app/fg-review4-late-history-id');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoExecute: true, autoInsert: false, autoSubmit: false, autoExecuteDelay: 0 },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    let calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        const marker = String(args?.command ?? '');
+        calls.push(marker);
+        return `ok:${marker}`;
+      },
+    };
+
+    const makeCallText = (command: string) =>
+      [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+        JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+        JSON.stringify({ type: 'parameter', key: 'command', value: command }),
+        JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+      ].join('\n');
+
+    // Part A: late-history-id (Round 1 starts ID-less, remounts under uq1 with a newly assigned ID)
+    page.editor.textContent = 'First turn prompt';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const uq1 = document.createElement('user-query');
+    uq1.textContent = 'First turn prompt';
+    const mr1 = document.createElement('model-response');
+    const pre1 = document.createElement('pre');
+    pre1.textContent = makeCallText('first-marker');
+    mr1.appendChild(pre1);
+    document.body.append(uq1, mr1);
+
+    const waitA1 = Date.now() + 3000;
+    while (Date.now() < waitA1 && calls.length < 1) await sleep(30);
+    assert(calls.length === 1 && calls[0] === 'first-marker', `Part A Round 1 failed: ${JSON.stringify(calls)}`);
+
+    page.editor.textContent = 'Second turn prompt';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    mr1.remove();
+    const mr1Late = document.createElement('model-response');
+    mr1Late.id = 'resp-1-late';
+    const pre1Late = document.createElement('pre');
+    pre1Late.textContent = makeCallText('first-marker');
+    mr1Late.appendChild(pre1Late);
+    document.body.appendChild(mr1Late);
+
+    await sleep(900);
+    assert(calls.length === 1, `Part A late-ID history remount must stay blocked, got ${JSON.stringify(calls)}`);
+
+    const uq2 = document.createElement('user-query');
+    uq2.textContent = 'Second turn prompt';
+    const mr2 = document.createElement('model-response');
+    mr2.id = 'resp-2';
+    const pre2 = document.createElement('pre');
+    pre2.textContent = makeCallText('second-marker');
+    mr2.appendChild(pre2);
+    document.body.append(uq2, mr2);
+
+    const waitA2 = Date.now() + 3000;
+    while (Date.now() < waitA2 && calls.length < 2) await sleep(40);
+    assert(calls.length === 2 && calls[1] === 'second-marker', `Part A new turn must run second-marker, got ${JSON.stringify(calls)}`);
+
+    // Part B: history-stable-parent (outer <div id="turn-1"> without .conversation-container class)
+    calls = [];
+    document.querySelectorAll('#turn-1, #turn-2, user-query, model-response').forEach(el => el.remove());
+    resetGeminiTurnGateForTests();
+    performanceCleanup.clearAllCaches();
+    window.__setMockPath('/app/fg-review4-stable-parent');
+
+    page.editor.textContent = 'Stable parent turn 1';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const turn1Wrap = document.createElement('div');
+    turn1Wrap.id = 'turn-1';
+    const uqB1 = document.createElement('user-query');
+    uqB1.textContent = 'Stable parent turn 1';
+    const mrB1 = document.createElement('model-response');
+    const preB1 = document.createElement('pre');
+    preB1.textContent = makeCallText('first-marker');
+    mrB1.appendChild(preB1);
+    turn1Wrap.append(uqB1, mrB1);
+    document.body.appendChild(turn1Wrap);
+
+    const waitB1 = Date.now() + 3000;
+    while (Date.now() < waitB1 && calls.length < 1) await sleep(30);
+    assert(calls.length === 1 && calls[0] === 'first-marker', `Part B Round 1 failed: ${JSON.stringify(calls)}`);
+
+    page.editor.textContent = 'Stable parent turn 2';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    mrB1.remove();
+    const mrB1Late = document.createElement('model-response');
+    mrB1Late.id = 'resp-1-late';
+    const preB1Late = document.createElement('pre');
+    preB1Late.textContent = makeCallText('first-marker');
+    mrB1Late.appendChild(preB1Late);
+    turn1Wrap.appendChild(mrB1Late);
+
+    await sleep(900);
+    assert(calls.length === 1, `Part B stable-parent late-ID remount must stay blocked, got ${JSON.stringify(calls)}`);
+
+    // A changing ID on the response must not hide the stable enclosing turn.
+    // Keep the same user query and shell while the old response is replaced again.
+    const mrB1WithOwnId = document.createElement('model-response');
+    mrB1WithOwnId.setAttribute('data-response-id', 'old-response-remount');
+    const preB1WithOwnId = document.createElement('pre');
+    preB1WithOwnId.textContent = makeCallText('first-marker');
+    mrB1WithOwnId.appendChild(preB1WithOwnId);
+    mrB1Late.replaceWith(mrB1WithOwnId);
+    await sleep(900);
+    assert(calls.length === 1, `Changed response ID inside the old turn must not run again: ${JSON.stringify(calls)}`);
+
+    const turn2Wrap = document.createElement('div');
+    turn2Wrap.id = 'turn-2';
+    const uqB2 = document.createElement('user-query');
+    uqB2.textContent = 'Stable parent turn 2';
+    const mrB2 = document.createElement('model-response');
+    mrB2.id = 'resp-2';
+    const preB2 = document.createElement('pre');
+    preB2.textContent = makeCallText('second-marker');
+    mrB2.appendChild(preB2);
+    turn2Wrap.append(uqB2, mrB2);
+    document.body.appendChild(turn2Wrap);
+
+    const waitB2 = Date.now() + 3000;
+    while (Date.now() < waitB2 && calls.length < 2) await sleep(40);
+    assert(calls.length === 2 && calls[1] === 'second-marker', `Part B new turn-2 must execute second-marker, got ${JSON.stringify(calls)}`);
+  });
+
+  // Test 42 (Review4 P2 — late-id): Deferred early ID-less card wakes up and auto-executes once user-query + ID arrive later
+  await runTest('Gemini direct observer wakes deferred early card once its user-query and response ID arrive later', async () => {
+    window.__setMockPath('/app/fg-review4-late-id');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoExecute: true, autoInsert: false, autoSubmit: false, autoExecuteDelay: 0 },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        const marker = String(args?.command ?? '');
+        calls.push(marker);
+        return `ok:${marker}`;
+      },
+    };
+
+    const makeCallText = (command: string) =>
+      [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+        JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+        JSON.stringify({ type: 'parameter', key: 'command', value: command }),
+        JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+      ].join('\n');
+
+    // Round 1
+    page.editor.textContent = 'First question';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const uq1 = document.createElement('user-query');
+    uq1.textContent = 'First question';
+    const mr1 = document.createElement('model-response');
+    mr1.id = 'resp-1';
+    const pre1 = document.createElement('pre');
+    pre1.textContent = makeCallText('first-marker');
+    mr1.appendChild(pre1);
+    document.body.append(uq1, mr1);
+
+    const wait1 = Date.now() + 3000;
+    while (Date.now() < wait1 && calls.length < 1) await sleep(30);
+    assert(calls.length === 1 && calls[0] === 'first-marker', `Round 1 failed: ${JSON.stringify(calls)}`);
+
+    // Round 2: submit, mount mr2 FIRST with NO id and NO uq2 -> deferred initially, then uq2 + mr2.id arrive
+    page.editor.textContent = 'Second question';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const mr2 = document.createElement('model-response');
+    const pre2 = document.createElement('pre');
+    pre2.textContent = makeCallText('second-marker');
+    mr2.appendChild(pre2);
+    document.body.appendChild(mr2);
+
+    await sleep(120);
+    const uq2 = document.createElement('user-query');
+    uq2.textContent = 'Second question';
+    document.body.insertBefore(uq2, mr2);
+    mr2.id = 'resp-2';
+
+    const wait2 = Date.now() + 3000;
+    while (Date.now() < wait2 && calls.length < 2) await sleep(40);
+    assert(
+      calls.length === 2 && calls[1] === 'second-marker',
+      `Deferred card must wake up and execute second-marker after uq2 + resp-2 arrive, got ${JSON.stringify(calls)}`,
+    );
+  });
+
+  // Test 43 (Review4 P2 — redo-reused-pre): Explicit Redo reusing the EXACT same <pre> element rebinds and executes new call_id=1
+  await runTest('Gemini direct observer executes new call_id=1 when explicit Redo reuses the exact same pre element', async () => {
+    window.__setMockPath('/app/fg-review4-redo-reused-pre');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoExecute: true, autoInsert: false, autoSubmit: false, autoExecuteDelay: 0 },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        const marker = String(args?.command ?? '');
+        calls.push(marker);
+        return `ok:${marker}`;
+      },
+    };
+
+    const makeCallText = (command: string, complete: boolean) => {
+      const lines = [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+        JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+        JSON.stringify({ type: 'parameter', key: 'command', value: command }),
+      ];
+      if (complete) lines.push(JSON.stringify({ type: 'function_call_end', call_id: 1 }));
+      return lines.join('\n');
+    };
+
+    page.editor.textContent = 'Run and Redo with reused pre';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const uq1 = document.createElement('user-query');
+    uq1.textContent = 'Run and Redo with reused pre';
+    const mr1 = document.createElement('model-response');
+    mr1.id = 'resp-redo-reuse';
+    const pre1 = document.createElement('pre');
+    pre1.textContent = makeCallText('first-marker', true);
+    mr1.appendChild(pre1);
+    document.body.append(uq1, mr1);
+
+    const wait1 = Date.now() + 3000;
+    while (Date.now() < wait1 && calls.length < 1) await sleep(30);
+    assert(calls.length === 1 && calls[0] === 'first-marker', `Expected first-marker execution, got ${JSON.stringify(calls)}`);
+
+    // Click Redo, then mutate the EXACT same pre1 element (partial -> complete)
+    const redoBtn = document.createElement('button');
+    redoBtn.type = 'button';
+    redoBtn.setAttribute('aria-label', 'Redo');
+    redoBtn.textContent = 'Redo';
+    mr1.appendChild(redoBtn);
+    redoBtn.click();
+
+    pre1.textContent = makeCallText('second-marker', false);
+    await sleep(60);
+    pre1.textContent = makeCallText('second-marker', true);
+
+    const wait2 = Date.now() + 3000;
+    while (Date.now() < wait2 && calls.length < 2) await sleep(40);
+    assert(
+      calls.length === 2 && calls[1] === 'second-marker',
+      `Explicit Redo reusing same <pre> must execute second-marker, got ${JSON.stringify(calls)}`,
+    );
+  });
+
+  // Test 44 (Review5 P2): Repeated prompt text after an ID-less first turn is removed still executes a new response with an independent ID, while full-turn remount gaining a late ID stays blocked
+  await runTest('Gemini direct observer executes repeated prompt with independent response ID even when prior ID-less turn was removed', async () => {
+    window.__setMockPath('/app/fg-review5-repeat-idless-first');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: { ...state.preferences, autoExecute: true, autoInsert: false, autoSubmit: false, autoExecuteDelay: 0 },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+    startDirectMonitoring();
+
+    let calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        const marker = String(args?.command ?? '');
+        calls.push(marker);
+        return `ok:${marker}`;
+      },
+    };
+
+    const makeCallText = (command: string, callId = 1) =>
+      [
+        JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: callId }),
+        JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+        JSON.stringify({ type: 'parameter', key: 'command', value: command }),
+        JSON.stringify({ type: 'function_call_end', call_id: callId }),
+      ].join('\n');
+
+    // Part A: ID-less Turn 1 removed + identical repeated prompt + new response with data-response-id="response-2"
+    page.editor.textContent = '继续';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const uq1 = document.createElement('user-query');
+    uq1.textContent = '继续';
+    const mr1 = document.createElement('model-response');
+    const pre1 = document.createElement('pre');
+    pre1.textContent = makeCallText('first-marker');
+    const sharedExample = document.createElement('pre');
+    sharedExample.textContent = 'gradle --version';
+    mr1.append(sharedExample, pre1);
+    document.body.append(uq1, mr1);
+
+    const wait1 = Date.now() + 3000;
+    while (Date.now() < wait1 && calls.length < 1) await sleep(30);
+    assert(calls.length === 1 && calls[0] === 'first-marker', `Part A Round 1 failed: ${JSON.stringify(calls)}`);
+
+    page.editor.textContent = '继续';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    uq1.remove();
+    mr1.remove();
+
+    const uq2 = document.createElement('user-query');
+    uq2.textContent = '继续';
+    const mr2 = document.createElement('model-response');
+    mr2.setAttribute('data-response-id', 'response-2');
+    const pre2 = document.createElement('pre');
+    pre2.textContent = makeCallText('second-marker');
+    mr2.append(sharedExample.cloneNode(true), pre2);
+    document.body.append(uq2, mr2);
+
+    const wait2 = Date.now() + 3000;
+    while (Date.now() < wait2 && calls.length < 2) await sleep(40);
+    assert(
+      calls.length === 2 && calls[1] === 'second-marker',
+      `Part A repeated prompt after ID-less turn removal must execute second-marker, got ${JSON.stringify(calls)}`,
+    );
+
+    // Part B (reverse control): Full-turn remount of ID-less Turn 1 gaining a late ID with identical block text stays blocked
+    calls = [];
+    document.querySelectorAll('user-query, model-response').forEach(el => el.remove());
+    resetGeminiTurnGateForTests();
+    performanceCleanup.clearAllCaches();
+    window.__setMockPath('/app/fg-review5-full-remount-late-id');
+
+    page.editor.textContent = '继续';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const uqB1 = document.createElement('user-query');
+    uqB1.textContent = '继续';
+    const mrB1 = document.createElement('model-response');
+    const preB1 = document.createElement('pre');
+    const siblingCall = makeCallText('first-sibling', 2);
+    preB1.textContent = [makeCallText('first-marker'), siblingCall].join('\n');
+    mrB1.appendChild(preB1);
+    document.body.append(uqB1, mrB1);
+
+    const waitB1 = Date.now() + 3000;
+    while (Date.now() < waitB1 && calls.length < 2) await sleep(30);
+    assert(calls.join(',') === 'first-marker,first-sibling', `Part B Round 1 failed: ${JSON.stringify(calls)}`);
+
+    page.editor.textContent = '第二步';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    uqB1.remove();
+    mrB1.remove();
+
+    const uqB1Remount = document.createElement('user-query');
+    uqB1Remount.textContent = '继续';
+    const mrB1Late = document.createElement('model-response');
+    mrB1Late.setAttribute('data-response-id', 'response-1-late');
+    const preB1Late = document.createElement('pre');
+    preB1Late.textContent = makeCallText('first-marker');
+    mrB1Late.appendChild(preB1Late);
+    document.body.append(uqB1Remount, mrB1Late);
+
+    await sleep(900);
+    assert(calls.length === 2, `Part B full-turn remount gaining late ID must stay blocked, got ${JSON.stringify(calls)}`);
+
+    // The same historical response can be reconstructed incrementally and with different JSON spacing.
+    const replay = document.createElement('model-response');
+    replay.setAttribute('data-response-id', 'response-1-late');
+    const replayPre = document.createElement('pre');
+    const replayLines = makeCallText('first-marker').replaceAll(':', ': ').split('\n');
+    replayPre.textContent = replayLines.slice(0, -1).join('\n');
+    replay.appendChild(replayPre);
+    mrB1Late.replaceWith(replay);
+    await sleep(100);
+    replayPre.textContent = replayLines.join('\n');
+    await sleep(700);
+    replayPre.textContent += '\n' + siblingCall;
+    await sleep(900);
+    assert(calls.length === 2, `Part B partial historical replay must not execute: ${JSON.stringify(calls)}`);
+
+    const uqB2 = document.createElement('user-query');
+    uqB2.textContent = '第二步';
+    const mrB2 = document.createElement('model-response');
+    mrB2.setAttribute('data-response-id', 'response-2');
+    const preB2 = document.createElement('pre');
+    preB2.textContent = makeCallText('second-marker');
+    mrB2.appendChild(preB2);
+    document.body.append(uqB2, mrB2);
+
+    const waitB2 = Date.now() + 3000;
+    while (Date.now() < waitB2 && calls.length < 3) await sleep(40);
+    assert(
+      calls.join(',') === 'first-marker,first-sibling,second-marker',
+      `Part B genuine Round 2 must execute second-marker, got ${JSON.stringify(calls)}`,
+    );
+
+    // Whitespace inside parameters is data, even when everything else about the calls matches.
+    document.querySelectorAll('user-query, model-response').forEach(el => el.remove());
+    resetGeminiTurnGateForTests();
+    performanceCleanup.clearAllCaches();
+    window.__setMockPath('/app/fg-repeat-literal-spaces');
+    calls = [];
+    for (const [index, command] of ["echo 'a b'", "echo 'a  b'"].entries()) {
+      page.editor.textContent = '继续';
+      page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      page.editor.textContent = '';
+      page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelectorAll('user-query, model-response').forEach(el => el.remove());
+      const query = document.createElement('user-query');
+      query.textContent = '继续';
+      const reply = document.createElement('model-response');
+      if (index === 1) reply.setAttribute('data-response-id', 'second');
+      const pre = document.createElement('pre');
+      pre.textContent = makeCallText(command);
+      reply.appendChild(pre);
+      document.body.append(query, reply);
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && calls.length <= index) await sleep(40);
+      assert(calls.length === index + 1 && calls[index] === command, `Expected command ${JSON.stringify(command)}, got ${JSON.stringify(calls)}`);
+    }
+  });
+
+  // Test 40: A hidden mirror copy inside div.query-content must not duplicate the Tool result
+  await runTest('Expanded Tool result shows one copy per call when Gemini keeps a hidden mirror inside query-content', async () => {
+    window.__setMockPath('/app/fg-mirror-expanded-count');
+    const page = mountGeminiDom();
+    const adapter = setupGeminiAdapter();
+
+    const marker = 'CMD_A 17:26:57.300';
+    const single = `<function_result call_id="1">\n${marker}\nline 2 with spaces\n  indented tail\n</function_result>`;
+    const hits = (text: string, needle = marker) => text.split(needle).length - 1;
+
+    // Manual Run + Insert path: the editor holds the payload exactly once and submits it once.
+    assert(await adapter.insertText(single, { source: 'tool-result' }), 'manual insert must succeed');
+    assert(await adapter.submitForm(), 'manual submit must succeed');
+    assert(page.sentMessages.length === 1, `manual run/insert must submit once, got ${page.sentMessages.length}`);
+    assert(hits(page.sentMessages[0]) === 1, `sent payload must carry one result, got ${hits(page.sentMessages[0])}`);
+
+    type MirrorKind = 'plain-text' | 'none' | 'hidden-attr' | 'display-none' | 'aria-hidden' | 'visible-copy';
+    const renderBubble = (text: string, mirror: MirrorKind, hiddenFirst = false) => {
+      const bubble = document.createElement('user-query');
+      const qc = document.createElement('div');
+      qc.className = 'query-content';
+      const shown = document.createElement('div');
+      shown.className = 'query-text';
+      shown.textContent = text;
+
+      if (mirror === 'plain-text') {
+        qc.textContent = text;
+      } else if (mirror === 'none') {
+        qc.appendChild(shown);
+      } else {
+        const copy = shown.cloneNode(true) as HTMLElement;
+        if (mirror === 'hidden-attr') copy.hidden = true;
+        if (mirror === 'display-none') copy.style.display = 'none';
+        if (mirror === 'aria-hidden') copy.setAttribute('aria-hidden', 'true');
+        qc.append(...(hiddenFirst ? [copy, shown] : [shown, copy]));
+      }
+
+      bubble.appendChild(qc);
+      document.body.appendChild(bubble);
+      assert(renderFunctionResult(qc, { current: false }) === true, `renderer must fold the ${mirror} bubble`);
+      qc.querySelector<HTMLButtonElement>('.expand-button')!.click();
+      return {
+        qc,
+        text: qc.querySelector<HTMLElement>('.function-result-content')?.textContent || '',
+        labels: qc.querySelectorAll('.call-id').length,
+      };
+    };
+
+    const plain = renderBubble(single, 'plain-text');
+    assert(hits(plain.text) === 1 && plain.labels === 1, `plain text bubble must show one result, got ${hits(plain.text)}/${plain.labels}`);
+
+    const noMirror = renderBubble(single, 'none');
+    assert(hits(noMirror.text) === 1 && noMirror.labels === 1, `single-branch bubble must show one result, got ${hits(noMirror.text)}`);
+
+    // Freshly sent bubble: what the user expands right after submit.
+    const fresh = renderBubble(page.sentMessages[0], 'hidden-attr');
+    assert(hits(fresh.text) === 1 && fresh.labels === 1, `fresh mirrored bubble must show one result, got ${hits(fresh.text)}/${fresh.labels}`);
+    assert(
+      fresh.text.includes(`${marker}\nline 2 with spaces\n  indented tail`),
+      `multi-line output must be preserved verbatim, got ${JSON.stringify(fresh.text)}`,
+    );
+
+    // Historical load, mirror both after and before the visible branch.
+    for (const [kind, hiddenFirst] of [
+      ['hidden-attr', true],
+      ['display-none', false],
+      ['aria-hidden', false],
+    ] as Array<[MirrorKind, boolean]>) {
+      const history = renderBubble(single, kind, hiddenFirst);
+      assert(
+        hits(history.text) === 1 && history.labels === 1 && history.text.includes('indented tail'),
+        `historical ${kind}${hiddenFirst ? ' (mirror first)' : ''} bubble must show one result, got ${hits(history.text)}/${history.labels}`,
+      );
+    }
+
+    // No reliable copy evidence: keep both, never truncate silently.
+    const ambiguous = renderBubble(single, 'visible-copy');
+    assert(hits(ambiguous.text) === 2 && ambiguous.labels === 2, `visible duplicate without hidden evidence must be kept, got ${hits(ambiguous.text)}`);
+
+    // Batched results, including two distinct call ids with identical output.
+    const batch = [
+      '<function_result call_id="1">',
+      'SAME_OUTPUT',
+      '</function_result>',
+      '<function_result call_id="2">',
+      'SAME_OUTPUT',
+      '</function_result>',
+    ].join('\n');
+    const batched = renderBubble(batch, 'hidden-attr');
+    assert(hits(batched.text, 'SAME_OUTPUT') === 2 && batched.labels === 2, `batched identical outputs must both render, got ${hits(batched.text, 'SAME_OUTPUT')}/${batched.labels}`);
+    const sectionLabels = Array.from(batched.qc.querySelectorAll('.function-result-content .call-id')).map(el => el.textContent);
+    assert(sectionLabels.join(',') === '1,2', `batched sections must keep call order and ids, got ${sectionLabels.join(',')}`);
+  });
+
+  await runTest('Gemini keeps other result nodes, line breaks and indentation when removing a hidden copy', async () => {
+    const result = (body: string) => `<function_result call_id="1">${body}</function_result>`;
+    const branch = (body: string, hidden = false) => {
+      const element = document.createElement('div');
+      element.textContent = result(body);
+      element.hidden = hidden;
+      return element;
+    };
+    const expand = (...nodes: (Node | string)[]) => {
+      const block = document.createElement('div');
+      block.className = 'query-content';
+      block.append(...nodes);
+      document.body.append(block);
+      assert(renderFunctionResult(block, { current: false }), 'result bubble must render');
+      block.querySelector<HTMLButtonElement>('.expand-button')!.click();
+      return Array.from(block.querySelectorAll('.call-id')).length + '|' +
+        block.querySelector('.function-result-content')!.textContent;
+    };
+    const group = document.createElement('div');
+    group.append(branch('SECOND'), branch('SECOND', true));
+    const mixed = expand(result('FIRST'), group, result('THIRD'));
+    assert(mixed.startsWith('3|') && /FIRST[\s\S]*SECOND[\s\S]*THIRD/.test(mixed),
+      `keep the results surrounding the hidden copy in order, got ${mixed}`);
+    const distinct = expand(branch('part  one'), branch('part one', true));
+    assert(distinct.startsWith('2|') && distinct.includes('part  one') && distinct.includes('part one'),
+      `different tool output must survive whitespace comparison, got ${distinct}`);
+    const multiline = document.createElement('div');
+    const first = document.createElement('p');
+    first.append('<function_result call_id="1">start', document.createElement('br'), '  indented');
+    const last = document.createElement('p');
+    last.textContent = 'end</function_result>';
+    multiline.append(first, last);
+    const copy = multiline.cloneNode(true) as HTMLElement;
+    copy.hidden = true;
+    const lines = expand(multiline, copy);
+    assert(lines.startsWith('1|') && lines.includes('start\n  indented\nend'),
+      `keep HTML line breaks and indentation in the visible body, got ${lines}`);
+  });
+
+  await runTest('Gemini screen-reader heading and visible query lines represent one saved message', async () => {
+    const marker = 'MCP-ONCE 1234567890123';
+    const result = `<function_result call_id="1">\n${marker}\n  second line\n\n</function_result>`;
+    const check = (labelBody: string, visibleBody: string, expected: number) => {
+      // Minimal structure from a saved Gemini bubble. The heading is visually clipped by
+      // Angular CDK and includes the speaker name. Each native paragraph holds only one line.
+      const block = document.createElement('div');
+      block.className = 'query-content';
+      block.innerHTML = '<div class="query-text"><h5 class="cdk-visually-hidden screen-reader-user-query-label"><span>你说</span></h5></div>';
+      const queryText = block.querySelector('.query-text')!;
+      const label = queryText.querySelector('h5')!;
+      label.append(' ' + labelBody);
+      for (const line of visibleBody.split('\n')) {
+        const paragraph = document.createElement('p');
+        paragraph.className = 'query-text-line';
+        const part = document.createElement(line ? 'span' : 'br');
+        if (line) part.textContent = line;
+        paragraph.append(part);
+        queryText.append(paragraph);
+      }
+      document.body.append(block);
+      assert(renderFunctionResult(block, { current: false }), 'saved message should fold');
+      block.querySelector<HTMLButtonElement>('.expand-button')!.click();
+      const text = block.querySelector<HTMLElement>('.function-result-content')!.innerText;
+      assert(block.querySelectorAll('.call-id').length === expected, `expected ${expected} result labels`);
+      assert(text.split(marker).length - 1 === expected, `expected ${expected} timestamps in ${text}`);
+      assert(text.includes(marker + '\n  second line'), 'preserve multiline output and indentation');
+    };
+    const single = '---\n' + result;
+    const pair = single + '\n' + result;
+    check(single, '\n\n' + single, 1);
+    check(pair, pair, 2); // Two genuine results with identical ID and output.
+    check(pair, single, 2); // Second result is still missing from the visible paragraphs.
+    check(single, '', 1); // Only the accessibility heading has been populated.
+  });
+
+  // Test 41: Real execute -> insert -> submit -> expand counts one execution, one send and one display
+  await runTest('Gemini auto execution and submit then expanding the mirrored bubble displays the result once', async () => {
+    window.__setMockPath('/app/fg-mirror-auto-path');
+    const page = mountGeminiDom();
+    setupGeminiAdapter();
+    useToolStore.setState(state => ({
+      ...state,
+      availableTools: [{ name: 'webcodex.run_shell', description: 'Run shell', schema: '{}' }],
+      enabledTools: new Set(['webcodex.run_shell']),
+    }));
+    useUIStore.setState(state => ({
+      ...state,
+      preferences: {
+        ...state.preferences,
+        autoExecute: true,
+        autoInsert: true,
+        autoSubmit: true,
+        autoExecuteDelay: 0,
+        autoInsertDelay: 0,
+        autoSubmitDelay: 0,
+      },
+    }));
+    initializeGeminiTurnGate();
+    await automationService.initialize();
+
+    const executions: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: any) => {
+        executions.push(String(args?.command ?? ''));
+        return 'AUTO_OUTPUT first line\nsecond line';
+      },
+    };
+
+    page.editor.textContent = 'Run the tool once';
+    page.editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    page.editor.textContent = '';
+    page.editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const response = document.createElement('model-response');
+    const pre = document.createElement('pre');
+    pre.setAttribute('data-block-id', 'mirror-auto-card');
+    pre.textContent = [
+      JSON.stringify({ type: 'function_call_start', name: 'webcodex.run_shell', call_id: 1 }),
+      JSON.stringify({ type: 'parameter', key: 'project', value: '~p1' }),
+      JSON.stringify({ type: 'parameter', key: 'command', value: 'echo mirror-auto' }),
+      JSON.stringify({ type: 'function_call_end', call_id: 1 }),
+    ].join('\n');
+    response.appendChild(pre);
+    document.body.appendChild(response);
+    assert(renderFunctionCall(pre, { current: false }) === true, 'auto card must render');
+
+    const waitSend = Date.now() + 5000;
+    while (Date.now() < waitSend && page.sentMessages.length < 1) await sleep(50);
+    await sleep(200);
+
+    assert(executions.length === 1 && executions[0] === 'echo mirror-auto', `tool must execute once, got ${JSON.stringify(executions)}`);
+    assert(page.sentMessages.length === 1, `result must auto-submit once, got ${page.sentMessages.length}`);
+    const payload = page.sentMessages[0];
+    assert((payload.match(/<function_result\b/g) || []).length === 1, `submitted payload must contain one result block: ${payload}`);
+
+    // The page keeps a hidden copy of the bubble text next to the visible one.
+    const bubble = document.createElement('user-query');
+    const qc = document.createElement('div');
+    qc.className = 'query-content';
+    const shown = document.createElement('div');
+    shown.className = 'query-text';
+    shown.textContent = payload;
+    const mirror = shown.cloneNode(true) as HTMLElement;
+    mirror.hidden = true;
+    qc.append(shown, mirror);
+    bubble.appendChild(qc);
+    document.body.appendChild(bubble);
+
+    assert(renderFunctionResult(qc, { current: false }) === true, 'sent bubble must fold');
+    qc.querySelector<HTMLButtonElement>('.expand-button')!.click();
+    const content = qc.querySelector<HTMLElement>('.function-result-content')?.textContent || '';
+
+    assert(content.split('AUTO_OUTPUT first line').length - 1 === 1, `expanded result must appear once, got ${JSON.stringify(content)}`);
+    assert(content.split('second line').length - 1 === 1, `multi-line output must be preserved once, got ${JSON.stringify(content)}`);
+    assert(qc.querySelectorAll('.call-id').length === 1, `expanded card must show one call label, got ${qc.querySelectorAll('.call-id').length}`);
+    assert(qc.querySelector('.query-text') === null, 'hidden mirror branch must not survive the fold');
   });
 
   window.__testResults = results;

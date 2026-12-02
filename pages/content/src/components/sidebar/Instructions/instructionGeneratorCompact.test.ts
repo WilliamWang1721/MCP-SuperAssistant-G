@@ -13,6 +13,7 @@ import {
 } from './instructionGeneratorCompact';
 import { buildRtkInstructions } from './rtkInstructions';
 import { buildWebCodexFileEditGuidance } from './webcodexInstructions';
+import { generateInstructionsForMode } from './instructionPipeline';
 
 const makeWebCodexTools = () => [
   {
@@ -506,4 +507,145 @@ test('WebCodex search/read/edit rules adapt independently to disabled tools and 
     ]),
     '',
   );
+});
+
+// The Full prompt is built by instructionGeneratorJson.ts, which reads window.location.hostname.
+// Minimal browser shim: production code is the real pipeline; only the host lookup is provided.
+const withHost = <T>(host: string, fn: () => T): T => {
+  const prevLocation = (globalThis as any).location;
+  const prevWindow = (globalThis as any).window;
+  const location = { hostname: host, href: `https://${host}/`, origin: `https://${host}` };
+  (globalThis as any).location = location;
+  (globalThis as any).window = { ...(prevWindow && typeof prevWindow === 'object' ? prevWindow : {}), location };
+  try {
+    return fn();
+  } finally {
+    (globalThis as any).location = prevLocation;
+    if (prevWindow === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = prevWindow;
+  }
+};
+
+const fullModeTools = () =>
+  makeWebCodexTools().map(tool =>
+    tool.name === 'webcodex.run_shell'
+      ? {
+          ...tool,
+          schema: JSON.stringify({
+            type: 'object',
+            properties: {
+              project: { type: 'string', description: 'Project id.' },
+              command: { type: 'string', description: 'Shell command.' },
+            },
+            required: ['project', 'command'],
+          }),
+        }
+      : tool,
+  );
+
+test('generateInstructionsForMode(full) emits Full-only structure and per-tool schemas that compact never emits', () => {
+  const tools = fullModeTools();
+  const full = withHost('gemini.google.com', () => generateInstructionsForMode('full', tools, '', false, false));
+  const compact = withHost('gemini.google.com', () => generateInstructionsForMode('compact', tools, '', false, false));
+
+  // A mode switch regression drops the full tool catalogue or its parameter schemas.
+  assert.ok(full.includes('## AVAILABLE TOOLS FOR SUPERASSISTANT'));
+
+  // Full lists every advertised tool with its schema-derived parameters.
+  assert.ok(full.includes(' - webcodex.run_shell'));
+  assert.ok(full.includes('**Description**: List configured projects'));
+  assert.ok(full.includes('**Parameters**:'));
+  assert.ok(full.includes('- `project`: Project id. (string) (required)'));
+  assert.ok(full.includes('- `command`: Shell command. (string) (required)'));
+  assert.ok(full.includes(' - webcodex.read_workspace_changes'));
+
+  assert.ok(!compact.includes('## AVAILABLE TOOLS FOR SUPERASSISTANT'));
+  assert.ok(!compact.includes('**Parameters**:'));
+});
+
+test('Full prompt run_script guidance switches with availability and keeps long/nested-quote script rules', () => {
+  const withScript = withHost('gemini.google.com', () => generateInstructionsForMode('full', fullModeTools(), '', false, false));
+  assert.ok(withScript.includes('Large/nested-quote scripts (read/parse/edit): `webcodex.run_script`.'));
+  assert.ok(withScript.includes('`shell:"bash"`+`<<\'EOF\'`'));
+  assert.ok(withScript.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+  assert.ok(withScript.includes('No long/quoted `python -c`'));
+  assert.ok(withScript.includes("`replace/split/join` or `r'...'`; verify edits in same call"));
+  assert.ok(!withScript.includes('prefer python -c'));
+
+  const withoutScript = withHost('gemini.google.com', () =>
+    generateInstructionsForMode(
+      'full',
+      fullModeTools().filter(t => t.name !== 'webcodex.run_script'),
+      '',
+      false,
+      false,
+    ),
+  );
+  assert.ok(withoutScript.includes('Split long scripts.'));
+  assert.ok(!withoutScript.includes('webcodex.run_script'), 'disabled run_script must never be named');
+  assert.ok(withoutScript.includes('`shell:"bash"`+`<<\'EOF\'`'));
+  assert.ok(withoutScript.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+});
+
+test('Full prompt RTK section follows the RTK toggle and the run_process-only / slow-build / failure-log rules', () => {
+  const tools = fullModeTools();
+
+  const rtkOff = withHost('gemini.google.com', () => generateInstructionsForMode('full', tools, '', false, false));
+  assert.ok(!rtkOff.includes('RTK OUTPUT COMPRESSION'));
+
+  const rtkOn = withHost('gemini.google.com', () => generateInstructionsForMode('full', tools, '', false, true));
+  assert.ok(rtkOn.includes('RTK OUTPUT COMPRESSION (WebCodex `webcodex.run_shell`)'));
+  assert.ok(rtkOn.includes('Always prefix verbose read-only/test CLI commands with `rtk`'));
+  assert.ok(rtkOn.includes('`rtk git` (`status`/`diff`/`log`)'));
+  assert.ok(rtkOn.includes('NEVER wrap file edits, `python -c`, heredocs, redirects, pipes'));
+  assert.ok(rtkOn.includes('slow multi-package builds (like `pnpm build`) in `rtk`/`rtk err`'));
+  assert.ok(rtkOn.includes('capture stdout/stderr to a temp log and inspect that log on failure'));
+  assert.ok(rtkOn.includes('Windows pip: `rtk python -m pip`'));
+
+  const processOnly = tools.filter(t => t.name !== 'webcodex.run_shell');
+  const processRtkOff = withHost('gemini.google.com', () =>
+    generateInstructionsForMode('full', processOnly, '', false, false),
+  );
+  assert.ok(!processRtkOff.includes('RTK OUTPUT COMPRESSION'));
+  assert.ok(processRtkOff.includes('Scripts/edits via `webcodex.run_script`'));
+
+  const processRtkOn = withHost('gemini.google.com', () =>
+    generateInstructionsForMode('full', processOnly, '', false, true),
+  );
+  assert.ok(processRtkOn.includes('RTK OUTPUT COMPRESSION (WebCodex `webcodex.run_process` only)'));
+  assert.ok(processRtkOn.includes('Use executable `rtk` with original args'));
+  assert.ok(processRtkOn.includes('call `webcodex.work_on_project` before the first command'));
+  assert.ok(processRtkOn.includes('slow multi-package builds (like `pnpm build`;'));
+  assert.ok(processRtkOn.includes('Windows pip: `rtk python -m pip`'));
+
+  const noShellNoScript = processOnly.filter(t => t.name !== 'webcodex.run_script');
+  const noRunner = withHost('gemini.google.com', () =>
+    generateInstructionsForMode('full', noShellNoScript, '', false, true),
+  );
+  assert.ok(noRunner.includes('No WebCodex `run_shell` is available; stop and report instead of inventing tools'));
+  assert.ok(noRunner.includes('RTK OUTPUT COMPRESSION (WebCodex `webcodex.run_process` only)'));
+
+  const noRunners = withHost('gemini.google.com', () =>
+    generateInstructionsForMode(
+      'full',
+      noShellNoScript.filter(t => t.name !== 'webcodex.run_process'),
+      '',
+      false,
+      true,
+    ),
+  );
+  assert.ok(!noRunners.includes('RTK OUTPUT COMPRESSION'), 'no runner tool must produce no RTK section');
+});
+
+test('Full prompt keeps WebCodex-only rules out of non-WebCodex servers even when RTK is opted in', () => {
+  const generic = [
+    { name: 'run_shell', schema: '{"type":"object","properties":{"command":{"type":"string"}}}', description: 'Run a shell command.' },
+    { name: 'read_file', schema: '{"type":"object","properties":{"path":{"type":"string"}}}', description: 'Read a file.' },
+  ];
+  const full = withHost('gemini.google.com', () => generateInstructionsForMode('full', generic, '', false, true));
+  assert.ok(full.includes('## AVAILABLE TOOLS FOR SUPERASSISTANT'));
+  assert.ok(full.includes(' - run_shell'));
+  assert.ok(!full.includes('WEBCODEX RULES'));
+  assert.ok(!full.includes('RTK OUTPUT COMPRESSION'));
+  assert.ok(!full.includes('webcodex.'));
 });

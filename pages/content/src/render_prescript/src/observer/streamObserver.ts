@@ -215,10 +215,10 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
   // Track consecutive inactive periods (no content changes)
   let inactivePeriods = 0;
   let lastContentLength = node.textContent?.length || 0;
-  let detectedIncompleteTags = false;
+  let pausedAfterWarning = false;
 
   // Setup a periodic checker for this node that can detect abrupt endings
-  const periodicChecker = setInterval(() => {
+  const checkForAbruptEnd = (): void => {
     // Stop checking completed blocks so intervals don't accumulate in long chats
     if (completedStreams.has(blockId)) {
       clearInterval(periodicChecker);
@@ -247,14 +247,8 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
     const jsonEnds = (currentContent.match(/function_call_end/g) || []).length;
     const hasIncompleteJSON = jsonStarts > jsonEnds;
 
-    // Detect incomplete tags (XML or JSON)
-    if (hasOpenFunctionCallsTag || hasOpenInvokeTag || hasOpenParameterTags || hasIncompleteJSON) {
-      detectedIncompleteTags = true;
-    }
-
-    // If we previously detected incomplete tags, but content hasn't changed in 3 checks,
-    // this might be an abruptly ended stream
-    if (detectedIncompleteTags && currentLength === lastContentLength) {
+    const isIncomplete = hasOpenFunctionCallsTag || hasOpenInvokeTag || hasOpenParameterTags || hasIncompleteJSON;
+    if (isIncomplete && currentLength === lastContentLength) {
       inactivePeriods++;
 
       if (inactivePeriods >= 3) {
@@ -263,13 +257,12 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
 
         // Signal every still-loading card owned by this block (including multi-call segments
         // `${blockId}-s1`, `${blockId}-s2`, …) as stalled right away instead of spinning forever.
-        const loadingCards = Array.from(
-          document.querySelectorAll<HTMLElement>(
-            `.function-block.function-loading[data-block-id="${blockId}"], .function-block.function-loading[data-block-id^="${blockId}-s"]`,
-          ),
+        const openCards = document.querySelectorAll<HTMLElement>(
+          `.function-block:is(.function-loading, .function-stalled):is([data-block-id="${blockId}"], [data-block-id^="${blockId}-s"])`,
         );
-        if (loadingCards.length > 0) {
-          for (const card of loadingCards) {
+        if (openCards.length > 0) {
+          for (const card of openCards) {
+            if (card.classList.contains('function-stalled')) continue;
             const cardId = card.getAttribute('data-block-id') || blockId;
             document.dispatchEvent(
               new CustomEvent('stream-abruptly-ended', {
@@ -279,10 +272,10 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
           }
 
           if (CONFIG.debug) {
-            logger.debug(`Detected abruptly ended stream for block ${blockId} (${loadingCards.length} card(s))`);
+            logger.debug(`Detected abruptly ended stream for block ${blockId} (${openCards.length} open card(s))`);
           }
-
-          // We can clear this interval now
+          // Wait for fresh source text before checking for another stalled segment.
+          pausedAfterWarning = true;
           clearInterval(periodicChecker);
         }
       }
@@ -291,7 +284,8 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
       inactivePeriods = 0;
       lastContentLength = currentLength;
     }
-  }, 1000); // Check every second
+  };
+  let periodicChecker = setInterval(checkForAbruptEnd, 1000);
 
   const observer = new MutationObserver(mutations => {
     const isProcessingFlag = window._isProcessing !== undefined ? window._isProcessing : isProcessing;
@@ -347,6 +341,10 @@ export const monitorNode = (node: HTMLElement, blockId: string): void => {
       // Reset the inactive periods counter since we've seen new content
       inactivePeriods = 0;
       lastContentLength = node.textContent?.length || 0;
+      if (pausedAfterWarning) {
+        pausedAfterWarning = false;
+        periodicChecker = setInterval(checkForAbruptEnd, 1000);
+      }
 
       // Update the last updated timestamp when content changes
       streamingLastUpdated.set(blockId, Date.now());

@@ -146,6 +146,13 @@ let migratedPlaygroundTurn: { fromHref: string; toHref: string } | null = null;
 let urlPollTimer: number | null = null;
 let bindObserver: MutationObserver | null = null;
 let unsubSpaRoute: (() => void) | null = null;
+/**
+ * Renderer cards that were complete before this turn could be positively identified. They stay
+ * visible and unexecuted until the gate observes a binding change (user turn text filled in after
+ * the card rendered); each listener then re-derives provenance for its own cards.
+ */
+const deferredTurnListeners = new Set<() => void>();
+let lastBindingSignal = '';
 
 /**
  * One actual tool invocation started from a card (automatic or deliberate manual Run).
@@ -182,7 +189,10 @@ let nextInvocation = 1;
 // not keep authority for the rest of the page lifetime.
 const INVOCATION_TTL_MS = 30 * 60 * 1000;
 
-const logicalInvocationKey = (provenance: AistudioProvenance, callId: string | null | undefined): string =>
+const logicalInvocationKey = (
+  provenance: Pick<AistudioProvenance, 'session' | 'userTurnId' | 'turnId'>,
+  callId: string | null | undefined,
+): string =>
   `${provenance.session}|${provenance.userTurnId}|${provenance.turnId}|${callId ?? ''}`;
 
 const pruneInvocationRecords = (): void => {
@@ -525,18 +535,52 @@ const ensureBindObserver = (): void => {
     return;
   }
   if (bindObserver) return;
-  bindObserver = new MutationObserver(() => {
+  bindObserver = new MutationObserver(mutations => {
     if (!cycle || cycle.submittedUserTurnId) {
       stopBindObserver();
       return;
     }
+    // A user turn can appear empty and receive its text later (characterData) or be filled by
+    // inserting child nodes. Ignore model-side streaming so this observer stays cheap.
+    const touchesUserTurn = (node: Node | null): boolean => {
+      const element = node?.nodeType === Node.ELEMENT_NODE ? (node as Element) : node?.parentElement ?? null;
+      if (!element) return false;
+      if (element.closest('.function-block')) return false;
+      const turn = element.closest(TURN_SELECTOR);
+      return !turn || isUserTurn(turn);
+    };
+    const relevant = mutations.some(
+      mutation =>
+        touchesUserTurn(mutation.target) ||
+        Array.from(mutation.addedNodes).some(node => touchesUserTurn(node)),
+    );
+    if (!relevant) return;
     refreshSubmissionCycle();
     if (!cycle || cycle.submittedUserTurnId) stopBindObserver();
   });
-  bindObserver.observe(document.body, { childList: true, subtree: true });
+  bindObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
 };
 
-const refreshSubmissionCycle = (): void => {
+const bindingSignal = (): string =>
+  cycle
+    ? `${cycle.epoch}|${cycle.submittedUserTurnId ?? ''}|${cycle.allowedTurnIds.size}|${cycle.regenerate ? 'r' : 'u'}`
+    : 'none';
+
+/** Notify deferred-card owners only when the turn binding actually changed (bounded, no polling). */
+const publishBindingSignal = (): void => {
+  const next = bindingSignal();
+  if (next === lastBindingSignal) return;
+  lastBindingSignal = next;
+  for (const listener of Array.from(deferredTurnListeners)) {
+    try {
+      listener();
+    } catch (error) {
+      logger.debug('AI Studio deferred turn listener failed', error as Error);
+    }
+  }
+};
+
+const refreshSubmissionCycleCore = (): void => {
   if (!migrateOrCancelOnNavigation() || !cycle) return;
 
   trackSeenTurns();
@@ -622,6 +666,15 @@ const refreshSubmissionCycle = (): void => {
   }
 };
 
+/** Refresh, then publish any binding change so deferred cards can re-derive provenance once. */
+const refreshSubmissionCycle = (): void => {
+  try {
+    refreshSubmissionCycleCore();
+  } finally {
+    publishBindingSignal();
+  }
+};
+
 const beginSubmissionCycle = (
   origin: SubmissionCycle['origin'],
   explicitDraft?: string,
@@ -696,6 +749,7 @@ const beginSubmissionCycle = (
     regenerate: origin === 'regenerate',
   };
   ensureBindObserver();
+  publishBindingSignal();
   logger.debug(`AI Studio submission cycle ${cycle.epoch} started (${origin})`);
 };
 
@@ -853,6 +907,7 @@ export const cancelAistudioSubmission = (): void => {
   cycle = null;
   migratedPlaygroundTurn = null;
   clearInvocationRecords();
+  publishBindingSignal();
 };
 
 export const getAistudioPlaygroundTurnSessionId = (): number => {
@@ -945,6 +1000,58 @@ export const getAistudioProvenance = (element: Element | null): AistudioProvenan
   };
 };
 
+/**
+ * True when a complete card's model turn is plausibly part of the armed submission but cannot be
+ * positively identified yet (typically the submitted user turn was rendered empty and receives its
+ * text after the card). Only a turn that is new, after the baseline tail, and not already bound to
+ * a different user turn qualifies; everything else fails closed and is never re-adopted later.
+ */
+export const isAistudioTurnDeferred = (element: Element | null): boolean => {
+  if (!isAistudioHost() || !element) return false;
+  refreshSubmissionCycle();
+  const active = cycle;
+  if (!active || !active.submittedDraft) return false;
+
+  const modelTurn = getModelTurn(element);
+  const turnId = stableTurnId(modelTurn);
+  if (!turnId) return false;
+  if (active.allowedTurnIds.has(turnId)) return false;
+  if (historicalTurnIds.has(turnId) || active.baselineTurnIds.has(turnId)) return false;
+
+  const userTurn = findPrecedingUserTurn(modelTurn!);
+  const userTurnId = stableTurnId(userTurn);
+  if (!userTurnId) return false;
+  // A bound cycle accepts only the reply that immediately follows its verified user turn.
+  if (active.submittedUserTurnId) return userTurnId === active.submittedUserTurnId;
+  if (active.regenerate) return false;
+  if (active.baselineUserTurnIds.has(userTurnId) || historicalUserTurnIds.has(userTurnId)) return false;
+
+  const tail = active.baselineTail;
+  if (tail) {
+    const anchor = tail.isConnected ? tail : findTurnById(stableTurnId(tail) ?? '');
+    if (!anchor || !(anchor.compareDocumentPosition(userTurn!) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+      return false;
+    }
+  }
+  return true;
+};
+
+/** Current submission cycle epoch, or null when no cycle is armed (deferred cards are discarded). */
+export const getAistudioCycleEpoch = (): number | null =>
+  isAistudioHost() && cycle ? cycle.epoch : null;
+
+/**
+ * Subscribe to turn-binding changes. The listener runs only when the binding signature changes
+ * (user turn bound, model turn admitted, cycle started/ended), so rechecks stay bounded.
+ */
+export const onAistudioDeferredTurnStateChange = (listener: () => void): (() => void) => {
+  deferredTurnListeners.add(listener);
+  ensureBindObserver();
+  return () => {
+    deferredTurnListeners.delete(listener);
+  };
+};
+
 /** Revalidate at every automatic effect boundary (queued click, delayed insert, final send). */
 export const isAistudioProvenanceCurrent = (provenance: AistudioProvenance | null | undefined): boolean => {
   if (!isAistudioHost()) return true;
@@ -1017,9 +1124,25 @@ export const registerAistudioInvocation = (
   callId: string | null | undefined,
   invocationId: string | null | undefined,
   kind: 'automatic' | 'manual' = 'automatic',
+  card?: Element | null,
 ): boolean => {
   if (!isAistudioHost()) return true;
-  if (!provenance || !callId || !invocationId) return false;
+  if (!callId || !invocationId) return false;
+  if (!provenance) {
+    // A manual Run on an unbound card suppresses a later automatic click, even if the
+    // card remounts. Delivery still requires verified provenance and an invocation record.
+    if (kind === 'manual' && card && isAistudioTurnDeferred(card)) {
+      const modelTurn = getModelTurn(card);
+      const turnId = stableTurnId(modelTurn);
+      const userTurnId = modelTurn && stableTurnId(findPrecedingUserTurn(modelTurn));
+      if (turnId && userTurnId) {
+        const logicalKey = logicalInvocationKey({ session: sessionId, userTurnId, turnId }, callId);
+        pruneInvocationRecords();
+        autoClaims.set(logicalKey, { invocationId, logicalKey, createdAt: Date.now() });
+      }
+    }
+    return false;
+  }
   if (!isAistudioProvenanceCurrent(provenance)) return false;
   if (invocationRecords.has(invocationId)) return false;
 
@@ -1181,4 +1304,5 @@ export const __resetAistudioTurnGateForTests = (): void => {
   historicalUserTurnIds.clear();
   seenTurnIds.clear();
   seenUserTurnIds.clear();
+  lastBindingSignal = '';
 };

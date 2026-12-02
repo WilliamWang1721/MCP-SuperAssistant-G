@@ -13,6 +13,7 @@ import {
 } from '../mcpexecute/storage';
 import { displayResult } from './components';
 import { getCurrentConversationSessionId, isSameConversationContext } from '../provenance/conversationRoute';
+import { claimGeminiManualInvocation, isGeminiHost } from '../provenance/geminiTurnGate';
 import {
   createAistudioInvocationId,
   getAistudioProvenance,
@@ -124,13 +125,23 @@ export const updateHistoryPanel = (
 
   // Handle re-execution with async mcpClient
   reExecuteBtn.onclick = async () => {
-    const fnBlock = historyPanel.closest('.function-block');
+    const fnBlock = historyPanel.closest('.function-block') as HTMLElement | null;
+    if (isGeminiHost() && fnBlock) {
+      fnBlock.setAttribute('data-mcp-manual-executed', '1');
+      const manualBlockId = fnBlock.getAttribute('data-block-id');
+      const geminiLogicalKey = claimGeminiManualInvocation(fnBlock, executionData.callId);
+      if (manualBlockId || geminiLogicalKey) {
+        document.dispatchEvent(
+          new CustomEvent('mcp:cancel-auto-execute', { detail: { blockId: manualBlockId, geminiLogicalKey } }),
+        );
+      }
+    }
     // Deliberate "Run again" is a new invocation. A current card may auto-deliver its result; a
     // historical card has no provenance and therefore stays manual-only.
     const provenance = getAistudioProvenance(fnBlock);
     const invocationId = isAistudioHost() ? createAistudioInvocationId('manual') : null;
-    if (provenance && invocationId) {
-      registerAistudioInvocation(provenance, executionData.callId, invocationId, 'manual');
+    if (invocationId) {
+      registerAistudioInvocation(provenance, executionData.callId, invocationId, 'manual', fnBlock);
     }
 
     // Create results panel if it doesn't exist

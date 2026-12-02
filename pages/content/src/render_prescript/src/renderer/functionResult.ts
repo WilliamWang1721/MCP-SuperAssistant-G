@@ -1,5 +1,6 @@
 import { CONFIG } from '../core/config';
 import { rememberAistudioRenderedChunk } from '../provenance/aistudioTurnGate';
+import { isGeminiHost } from '../provenance/geminiTurnGate';
 import { applyThemeClass } from '../utils/themeDetector';
 import { createLogger } from '@extension/shared/lib/logger';
 import { bindI18nDomSync, setI18nAttr, setI18nText, type MessageKey } from '@extension/shared';
@@ -362,6 +363,83 @@ const createExpandableBlock = (config: ExpandableConfig, contentArea: HTMLDivEle
   return container;
 };
 
+const FUNCTION_RESULT_PAIR_RE = /<function_result\b[^>]*>[\s\S]*?<\/function_result>/;
+
+/**
+ * Only explicit hiding counts: `hidden`, `aria-hidden="true"`, `display:none`,
+ * `visibility:hidden|collapse`, `opacity:0`. Layout size is not used because an
+ * element may simply not be laid out yet, and dropping it would lose text.
+ */
+const isExplicitlyHidden = (element: HTMLElement, boundary: HTMLElement): boolean => {
+  const view = element.ownerDocument?.defaultView ?? null;
+
+  for (let node: HTMLElement | null = element; node && node !== boundary; node = node.parentElement) {
+    if (node.hasAttribute('hidden') || node.getAttribute('aria-hidden') === 'true') return true;
+    if (!view) continue;
+    const style = view.getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return true;
+    if (style.opacity !== '' && Number(style.opacity) === 0) return true;
+  }
+
+  return false;
+};
+
+// Compare complete sibling result bodies at their original location. Preserve all
+// other text nodes and whitespace, including results elsewhere in the bubble.
+const readGeminiResultText = (node: Node, bubble: HTMLElement): string => {
+  if (node.nodeType === Node.TEXT_NODE) return node.nodeValue ?? '';
+  if (!(node instanceof Element)) return '';
+  if (node.tagName === 'BR') return '\n';
+  if (node.childElementCount === 0) return node.textContent ?? '';
+
+  const children = Array.from(node.childNodes, child => ({ child, text: readGeminiResultText(child, bubble) }));
+  const groups = new Map<string, HTMLElement[]>();
+  for (const { child, text } of children) {
+    if (!(child instanceof HTMLElement) || !FUNCTION_RESULT_PAIR_RE.test(text)) continue;
+    const key = text.trim();
+    const group = groups.get(key);
+    if (group) group.push(child);
+    else groups.set(key, [child]);
+  }
+
+  const mirrors = new Set<Node>();
+  // Gemini's accessibility heading repeats the whole message (with a localized speaker
+  // prefix). Its visible counterpart is split across paragraphs, not a single sibling.
+  const readerLabel = node.matches('.query-text')
+    ? node.querySelector(':scope > .screen-reader-user-query-label')
+    : null;
+  if (readerLabel) {
+    const lines = children.filter(({ child }) => child instanceof Element && child.matches('.query-text-line'));
+    const body = lines.map(({ text }) => text === '\n' ? '' : text).join('\n').trim();
+    const labelText = readerLabel.textContent?.trimEnd() ?? '';
+    const labelResults = labelText.match(/<function_result\b[\s\S]*/)?.[0];
+    const visibleResults = body.match(/<function_result\b[\s\S]*/)?.[0];
+    // During rendering the visible lines may still be a prefix of the complete message.
+    if (labelResults && visibleResults && visibleResults.length < labelResults.length
+        && labelResults.startsWith(visibleResults) && FUNCTION_RESULT_PAIR_RE.test(labelResults)) {
+      for (const { child } of lines) mirrors.add(child);
+    } else if (FUNCTION_RESULT_PAIR_RE.test(body)) {
+      mirrors.add(readerLabel);
+    }
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const hidden = group.filter(child => isExplicitlyHidden(child, bubble));
+    if (hidden.length < group.length) hidden.forEach(child => mirrors.add(child));
+  }
+
+  let result = '';
+  let previousWasLine = false;
+  for (const { child, text } of children) {
+    if (mirrors.has(child)) continue;
+    const isLine = child instanceof Element && child.matches('p, .query-text-line');
+    if (isLine && previousWasLine && !result.endsWith('\n')) result += '\n';
+    result += text;
+    if (child instanceof Element || text.trim()) previousWasLine = isLine;
+  }
+  return result;
+};
+
 /**
  * Main function to render a function result block
  *
@@ -379,7 +457,7 @@ export const renderFunctionResult = (block: HTMLElement, isProcessingRef: { curr
     // Mark as processed to avoid duplicate processing
     processedResultElements.add(block);
 
-    const content = block.textContent || '';
+    let content = block.textContent || '';
 
     // Check if it contains MCP SuperAssistant system message or reminder tags
     const isSystemContext =
@@ -395,6 +473,9 @@ export const renderFunctionResult = (block: HTMLElement, isProcessingRef: { curr
     }
 
     // One submitted message can contain results from several calls, in delivery order.
+    if (isGeminiHost() && block.matches('div.query-content') && FUNCTION_RESULT_PAIR_RE.test(content)) {
+      content = readGeminiResultText(block, block);
+    }
     const results = Array.from(content.matchAll(/<function_result\b([^>]*)>([\s\S]*?)<\/function_result>/g),
       ([, attributes, body]) => ({
         callId: /\bcall_id="([^"]*)"/.exec(attributes)?.[1],

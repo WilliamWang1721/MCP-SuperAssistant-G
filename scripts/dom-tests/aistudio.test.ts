@@ -11,9 +11,11 @@ import {
   registerAistudioInvocation,
   claimAistudioAutomaticInvocation,
   isAistudioDeliveryAuthorized,
+  isAistudioTurnDeferred,
 } from '@src/render_prescript/src/provenance/aistudioTurnGate';
 import { renderFunctionResult } from '@src/render_prescript/src/renderer/functionResult';
 import { renderFunctionCall } from '@src/render_prescript/src/renderer/functionBlock';
+import { checkForUnprocessedFunctionCalls } from '@src/render_prescript/src/observer/mutationObserver';
 import {
   generateContentSignature,
   getPreviousExecution,
@@ -1125,6 +1127,384 @@ async function main() {
       (mcpClient as any).callTool = origCallTool;
       mcpClient.cleanup();
       delete (window as any).__mcpAvailableToolNames;
+    }
+  });
+
+  // ==== Late user-turn text regression (Playground /prompts/...): the user bubble can mount empty
+  // and receive its text after the model card is already rendered. The card must stay pending,
+  // re-derive provenance once the turn binds, execute exactly once, and return one result. Card
+  // text arriving via characterData and via child-node insertion must both work.
+  const mountLateTurnPage = async (path: string) => {
+    window.__setMockPath(path);
+    const page = mountAistudioDom();
+    setupStoresAndAdapter();
+    initializeAistudioTurnGate();
+    await automationService.initialize();
+    return page;
+  };
+
+  const submitPrompt = (page: MockPage, prompt: string) => {
+    page.ta.value = prompt;
+    page.ta.dispatchEvent(new Event('input', { bubbles: true }));
+    page.runBtn.dispatchEvent(makeTrustedEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+  };
+
+  const buildCallPre = (name: string, callId: number, params: string[]) => {
+    const pre = document.createElement('pre');
+    pre.textContent = [
+      `{"type":"function_call_start","name":"${name}","call_id":${callId}}`,
+      ...params,
+      `{"type":"function_call_end","call_id":${callId}}`,
+    ].join('\n');
+    return pre;
+  };
+
+  const waitFor = async (predicate: () => boolean, timeoutMs: number): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) await sleep(40);
+  };
+
+  // Test 11: text before vs text after the card; both late-fill mechanisms; repeated DOM updates
+  await runTest('Late user-turn text (before/characterData/child-node) executes once and auto-returns one result', async () => {
+    for (const mode of ['before', 'characterData', 'childNode'] as const) {
+      inputChips.teardown();
+      automationService.cleanup();
+      __resetAistudioTurnGateForTests();
+      timeOffset = 0;
+      const prompt = `This turn ${mode}`;
+      const page = await mountLateTurnPage(`/prompts/late-${mode}`);
+
+      let calls = 0;
+      (window as any).mcpClient = {
+        isReady: () => true,
+        callTool: async () => {
+          calls++;
+          return `LATE_${mode}`;
+        },
+      };
+
+      submitPrompt(page, prompt);
+      assert(page.sentMessages.length === 1, `${mode}: initial prompt sent`);
+      const userTurn = page.appendUserTurn(`late-user-${mode}`, mode === 'before' ? prompt : '');
+      const { block: modelBlock } = page.appendModelTurn(`late-model-${mode}`, '');
+      const pre = buildCallPre('list_projects', 91, ['{"type":"parameter","key":"query","value":"late"}']);
+      modelBlock.replaceWith(pre);
+
+      if (mode === 'before') {
+        assert(getAistudioProvenance(pre) !== null, 'before: turn bound as soon as the card appears');
+      } else {
+        assert(getAistudioProvenance(pre) === null, `${mode}: empty user bubble must not authorize the card`);
+      }
+      assert(renderFunctionCall(pre, { current: false }), `${mode}: card should render`);
+
+      if (mode === 'characterData') {
+        userTurn.querySelector<HTMLElement>('ms-text-chunk div')!.textContent = prompt;
+      } else if (mode === 'childNode') {
+        const chunk = userTurn.querySelector<HTMLElement>('ms-text-chunk')!;
+        const textNode = document.createElement('div');
+        textNode.textContent = prompt;
+        chunk.appendChild(textNode);
+        checkForUnprocessedFunctionCalls();
+      }
+
+      await waitFor(() => page.sentMessages.length >= 2, 6000);
+      assert(calls === 1, `${mode}: expected exactly one execution, got ${calls}`);
+      assert(page.sentMessages.length === 2, `${mode}: expected one auto-returned result, got ${page.sentMessages.length} sends`);
+      const reply = page.sentMessages[1];
+      assert(
+        (reply.match(/<function_result\b/g) || []).length === 1,
+        `${mode}: reply must contain exactly one tool result: ${reply}`,
+      );
+      assert(reply.includes('call_id="91"') && reply.includes(`LATE_${mode}`), `${mode}: reply must be this turn's result: ${reply}`);
+
+      // Repeated text changes and rescans must never add executions or sends.
+      const chunk = userTurn.querySelector<HTMLElement>('ms-text-chunk')!;
+      chunk.querySelector<HTMLElement>('div')!.textContent = `${prompt} `;
+      checkForUnprocessedFunctionCalls();
+      renderFunctionCall(pre, { current: false });
+      chunk.querySelector<HTMLElement>('div')!.textContent = prompt;
+      checkForUnprocessedFunctionCalls();
+      await sleep(1200);
+      assert(calls === 1, `${mode}: repeated updates must not re-execute (calls=${calls})`);
+      assert(page.sentMessages.length === 2, `${mode}: repeated updates must not send again`);
+    }
+  });
+
+  // Test 11b: a late card really waits for its user body. Leaving Auto Execute on is the adjacent
+  // positive control; turning only Auto Execute off (Auto Insert/Submit stay on) before the text
+  // arrives must leave the tool unrun: no call, no result message, no chip and no draft.
+  await runTest('Late user-turn card stays unexecuted and unreturned when Auto Execute is turned off before its text arrives', async () => {
+    const chipCount = (): number =>
+      document.getElementById('mcp-input-chips-host')?.shadowRoot?.querySelectorAll('.chip').length ?? 0;
+
+    const runCase = async (keepAutoExecuteOn: boolean) => {
+      inputChips.teardown();
+      automationService.cleanup();
+      __resetAistudioTurnGateForTests();
+      timeOffset = 0;
+      const page = await mountLateTurnPage(
+        keepAutoExecuteOn ? '/prompts/late-gate-control' : '/prompts/late-gate-off',
+      );
+      const calls: string[] = [];
+      (window as any).mcpClient = {
+        isReady: () => true,
+        callTool: async (name: string) => {
+          calls.push(name);
+          return 'GATE_WAKE_MARK';
+        },
+      };
+
+      submitPrompt(page, 'Gate wake check');
+      assert(page.sentMessages.length === 1, 'Initial prompt should be sent before the tool card');
+      const userTurn = page.appendUserTurn('late-gate-user', '');
+      const { block } = page.appendModelTurn('late-gate-model', '');
+      const pre = buildCallPre('list_projects', 71, ['{"type":"parameter","key":"query","value":"gate"}']);
+      block.replaceWith(pre);
+
+      // The card arrives while the user bubble is still empty: prove the gate really holds it,
+      // not that it silently treated the card as historical.
+      assert(getAistudioProvenance(pre) === null, 'Card must stay unbound while the user body is empty');
+      assert(isAistudioTurnDeferred(pre) === true, 'Card must be recognised as genuinely waiting for its user turn');
+      assert(renderFunctionCall(pre, { current: false }), 'Card should render while waiting');
+
+      if (!keepAutoExecuteOn) {
+        useUIStore.setState(state => ({
+          ...state,
+          preferences: { ...state.preferences, autoExecute: false, autoInsert: true, autoSubmit: true },
+        }));
+        await automationService.updateAutomationStateOnWindow();
+        const live = (window as any).__mcpAutomationState;
+        assert(live?.autoExecute === false, 'Auto Execute must be off at wake time');
+        assert(live?.autoInsert === true && live?.autoSubmit === true, 'Auto Insert and Auto Submit must stay on');
+      }
+
+      userTurn.querySelector<HTMLElement>('ms-text-chunk div')!.textContent = 'Gate wake check';
+
+      if (keepAutoExecuteOn) {
+        await waitFor(() => calls.length >= 1 && page.sentMessages.length >= 2, 6000);
+        assert(calls.join(',') === 'list_projects', `Control: expected exactly one execution, got ${calls.join(',')}`);
+        assert(page.sentMessages.length === 2, `Control: expected one auto-returned result, got ${page.sentMessages.length}`);
+        const reply = page.sentMessages[1];
+        assert(
+          (reply.match(/<function_result\b/g) || []).length === 1,
+          `Control: reply must contain exactly one tool result: ${reply}`,
+        );
+        assert(reply.includes('call_id="71"') && reply.includes('GATE_WAKE_MARK'), `Control: reply must carry this result: ${reply}`);
+      } else {
+        // Auto-execute (500ms) + coalesced submit (1000ms) + settle (800ms) must all have elapsed.
+        await sleep(2800);
+        assert(calls.length === 0, `Auto Execute off must prevent any tool execution, got ${calls.length}`);
+        assert(
+          page.sentMessages.length === 1,
+          `Auto Execute off must not send a result message, got ${page.sentMessages.length}`,
+        );
+        assert(!page.sentMessages[0].includes('<function_result'), 'Only the original prompt may be sent');
+        assert((page.ta.value || '') === '', `No result draft may be left in the composer, got: ${page.ta.value}`);
+        assert(chipCount() === 0, `No result chip may be queued, got ${chipCount()}`);
+      }
+    };
+
+    await runCase(true);
+    await runCase(false);
+  });
+
+  // Test 12: same reply, different call_ids — each executes once, one combined result message
+  await runTest('Deferred AI Studio cards with two call_ids each execute once and auto-return one combined result', async () => {
+    timeOffset = 0;
+    const page = await mountLateTurnPage('/prompts/late-two-calls');
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (name: string) => {
+        calls.push(name);
+        return name === 'list_projects' ? 'PAIR_A' : 'PAIR_B';
+      },
+    };
+
+    submitPrompt(page, 'Run two tools');
+    const userTurn = page.appendUserTurn('pair-user', '');
+    const { block: modelBlock } = page.appendModelTurn('pair-model', '');
+    const pre = document.createElement('pre');
+    pre.textContent = [
+      '{"type":"function_call_start","name":"list_projects","call_id":21}',
+      '{"type":"parameter","key":"filter","value":"a"}',
+      '{"type":"function_call_end","call_id":21}',
+      '{"type":"function_call_start","name":"work_on_project","call_id":22}',
+      '{"type":"parameter","key":"project","value":"b"}',
+      '{"type":"function_call_end","call_id":22}',
+    ].join('\n');
+    modelBlock.replaceWith(pre);
+    assert(getAistudioProvenance(pre) === null, 'Both cards start unbound');
+    assert(renderFunctionCall(pre, { current: false }), 'Both cards should render');
+
+    userTurn.querySelector<HTMLElement>('ms-text-chunk div')!.textContent = 'Run two tools';
+
+    await waitFor(() => page.sentMessages.length >= 2 && calls.length >= 2, 7000);
+    assert(calls.length === 2, `Each call_id must execute once: ${calls.join(',')}`);
+    assert(new Set(calls).size === 2, `Two distinct calls expected: ${calls.join(',')}`);
+    assert(page.sentMessages.length === 2, `Expected one combined result message, got ${page.sentMessages.length}`);
+    const reply = page.sentMessages[1];
+    const tags = [...reply.matchAll(/<function_result call_id="(\d+)">/g)].map(m => m[1]);
+    assert(tags.length === 2 && tags.includes('21') && tags.includes('22'), `Reply must carry both results once: ${reply}`);
+    assert(reply.includes('PAIR_A') && reply.includes('PAIR_B'), `Reply must carry both outputs: ${reply}`);
+
+    checkForUnprocessedFunctionCalls();
+    renderFunctionCall(pre, { current: false });
+    await sleep(1000);
+    assert(calls.length === 2, `No duplicate execution after rescan: ${calls.join(',')}`);
+    assert(page.sentMessages.length === 2, 'No duplicate send after rescan');
+  });
+
+  // Test 13: user manually runs while the deferred card is waiting — automatic path must not run again
+  await runTest('Manual Run during a deferred AI Studio card suppresses the automatic re-run', async () => {
+    timeOffset = 0;
+    const page = await mountLateTurnPage('/prompts/late-manual');
+    let calls = 0;
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async () => {
+        calls++;
+        return 'MANUAL_MARK';
+      },
+    };
+
+    submitPrompt(page, 'Manual race');
+    const userTurn = page.appendUserTurn('manual-user', '');
+    const { block: modelBlock } = page.appendModelTurn('manual-model', '');
+    const pre = buildCallPre('list_projects', 31, ['{"type":"parameter","key":"query","value":"manual"}']);
+    modelBlock.replaceWith(pre);
+    assert(renderFunctionCall(pre, { current: false }), 'Card should render');
+    const runButton = pre.parentElement?.querySelector<HTMLButtonElement>('.execute-button');
+    assert(!!runButton, 'Run button must exist while the card waits');
+
+    // Bind the turn (the automatic recheck is triggered by this change) and immediately run manually.
+    userTurn.querySelector<HTMLElement>('ms-text-chunk div')!.textContent = 'Manual race';
+    const manualRun = (runButton as any).onclick();
+    await manualRun;
+
+    await waitFor(() => page.sentMessages.length >= 2, 5000);
+    await sleep(1200);
+    assert(calls === 1, `Manual + automatic paths must execute once, got ${calls}`);
+    assert(page.sentMessages.length === 2, `Expected exactly one result message, got ${page.sentMessages.length}`);
+    assert((page.sentMessages[1].match(/<function_result\b/g) || []).length === 1, 'Exactly one tool result in the reply');
+  });
+
+  await runTest('A manual Run before user text arrives survives card remount and leaves its sibling eligible', async () => {
+    timeOffset = 0;
+    const page = await mountLateTurnPage('/prompts/late-manual-remount');
+    const calls: string[] = [];
+    (window as any).mcpClient = {
+      isReady: () => true,
+      callTool: async (_name: string, args: { query: string }) => {
+        calls.push(args.query);
+        return args.query;
+      },
+    };
+    submitPrompt(page, 'Manual before binding');
+    const user = page.appendUserTurn('late-manual-user', '');
+    const { block } = page.appendModelTurn('late-manual-model', '');
+    const manual = buildCallPre('list_projects', 31, ['{"type":"parameter","key":"query","value":"MANUAL_ONLY"}']);
+    block.replaceWith(manual);
+    assert(renderFunctionCall(manual, { current: false }), 'Manual card should render');
+    const card = manual.parentElement!.querySelector<HTMLElement>('.function-block')!;
+    assert(!getAistudioProvenance(card), 'User text must still be missing at manual Run');
+    await (card.querySelector('.execute-button') as any).onclick();
+    assert(calls.join(',') === 'MANUAL_ONLY', 'Manual Run should execute immediately');
+
+    const remount = document.createElement('pre');
+    remount.textContent = manual.textContent;
+    const sibling = buildCallPre('list_projects', 32, ['{"type":"parameter","key":"query","value":"AUTO_SIBLING"}']);
+    card.remove();
+    manual.replaceWith(remount, sibling);
+    renderFunctionCall(remount, { current: false });
+    renderFunctionCall(sibling, { current: false });
+    user.querySelector<HTMLElement>('ms-text-chunk div')!.textContent = 'Manual before binding';
+    await waitFor(() => page.sentMessages.length >= 2, 6000);
+    await sleep(800);
+    assert(calls.join(',') === 'MANUAL_ONLY,AUTO_SIBLING', `Expected each tool once, got ${calls.join(',')}`);
+    assert(page.sentMessages.length === 2, 'Expected just the prompt and the authorized sibling result');
+    const reply = page.sentMessages[1];
+    assert(reply.includes('AUTO_SIBLING') && !reply.includes('MANUAL_ONLY'), 'Only the verified sibling result may auto-send');
+  });
+
+  // Test 14: never adopt history, a later turn, or a card from another conversation
+  await runTest('Deferred adoption fails closed for history, later turns and other conversations', async () => {
+    // 14a. Historical replay while auto-execute/insert/submit are on
+    {
+      timeOffset = 0;
+      window.__setMockPath('/prompts/late-history');
+      const page = mountAistudioDom();
+      setupStoresAndAdapter();
+      let calls = 0;
+      (window as any).mcpClient = { isReady: () => true, callTool: async () => { calls++; return 'HISTORY'; } };
+      page.appendUserTurn('hist-user', 'old prompt');
+      const { block: histModel } = page.appendModelTurn('hist-model', '');
+      const histPre = buildCallPre('list_projects', 41, ['{"type":"parameter","key":"query","value":"old"}']);
+      histModel.replaceWith(histPre);
+      initializeAistudioTurnGate();
+      await automationService.initialize();
+      assert(renderFunctionCall(histPre, { current: false }), 'Historical card should render');
+      checkForUnprocessedFunctionCalls();
+      await sleep(1200);
+      assert(calls === 0, `Historical card must not auto-execute, got ${calls}`);
+      assert(page.sentMessages.length === 0, 'Historical card must not send');
+    }
+
+    // 14b. A later turn's card must not be adopted by the current submission
+    {
+      inputChips.teardown();
+      automationService.cleanup();
+      __resetAistudioTurnGateForTests();
+      timeOffset = 0;
+      const page = await mountLateTurnPage('/prompts/late-next-turn');
+      let calls = 0;
+      (window as any).mcpClient = { isReady: () => true, callTool: async () => { calls++; return 'CURRENT'; } };
+
+      submitPrompt(page, 'Current turn');
+      page.appendUserTurn('current-user', 'Current turn');
+      const { block: firstModel } = page.appendModelTurn('current-model', '');
+      const firstPre = buildCallPre('list_projects', 51, ['{"type":"parameter","key":"query","value":"current"}']);
+      firstModel.replaceWith(firstPre);
+      assert(renderFunctionCall(firstPre, { current: false }), 'Current card renders');
+      await waitFor(() => calls === 1 && page.sentMessages.length >= 2, 6000);
+      assert(calls === 1, `Current turn executes once, got ${calls}`);
+
+      page.appendUserTurn('later-user', 'Something else entirely');
+      const { block: laterModel } = page.appendModelTurn('later-model', '');
+      const laterPre = buildCallPre('work_on_project', 52, ['{"type":"parameter","key":"project","value":"later"}']);
+      laterModel.replaceWith(laterPre);
+      assert(renderFunctionCall(laterPre, { current: false }), 'Later card renders');
+      checkForUnprocessedFunctionCalls();
+      await sleep(1200);
+      assert(calls === 1, `Later turn card must not auto-execute, got ${calls}`);
+      assert(page.sentMessages.length === 2, `Later turn card must not send, got ${page.sentMessages.length}`);
+    }
+
+    // 14c. Navigating away while a card is pending cancels it even if its text arrives afterwards
+    {
+      inputChips.teardown();
+      automationService.cleanup();
+      __resetAistudioTurnGateForTests();
+      timeOffset = 0;
+      const page = await mountLateTurnPage('/prompts/late-nav-a');
+      let calls = 0;
+      (window as any).mcpClient = { isReady: () => true, callTool: async () => { calls++; return 'NAV'; } };
+
+      submitPrompt(page, 'Pending then leave');
+      const userTurn = page.appendUserTurn('nav-user', '');
+      const { block: modelBlock } = page.appendModelTurn('nav-model', '');
+      const pre = buildCallPre('list_projects', 61, ['{"type":"parameter","key":"query","value":"nav"}']);
+      modelBlock.replaceWith(pre);
+      assert(renderFunctionCall(pre, { current: false }), 'Pending card renders');
+
+      window.__setMockPath('/prompts/late-nav-b');
+      window.dispatchEvent(new Event('popstate'));
+      await sleep(100);
+      userTurn.querySelector<HTMLElement>('ms-text-chunk div')!.textContent = 'Pending then leave';
+      checkForUnprocessedFunctionCalls();
+      await sleep(1200);
+      assert(calls === 0, `Card must not be adopted after navigation, got ${calls}`);
+      assert(page.sentMessages.length === 1, `Only the original prompt may be sent, got ${page.sentMessages.length}`);
     }
   });
 
