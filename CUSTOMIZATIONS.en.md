@@ -53,6 +53,19 @@ After changing the toggle, re-run the generator and restart the proxy; the runni
 
 Detailed implementation-level notes for each release and fix. User-facing summaries live in [README.en.md](README.en.md) and [CHANGELOG.en.md](CHANGELOG.en.md).
 
+### v0.2.5 (2026-12-02)
+
+- **Gemini per-turn identity tracking & logical call claiming:**
+  - `pages/content/src/render_prescript/src/provenance/geminiTurnGate.ts`, `pages/content/src/render_prescript/src/renderer/functionBlock.ts`, `components.ts`, `functionHistory.ts`, and `pages/content/src/render_prescript/src/observer/mutationObserver.ts`: assign a stable `turnId` to each confirmed Gemini reply and reserve automatic invocations by `(sessionId, turnId, call_id)` so cross-turn `localStorage` history no longer blocks later turns reusing identical commands and `call_id: 1` (while keeping "Last run / Run again" intact).
+  - Hardened edge cases across live DOM observers: `activeTurnSawStopClear` prevents same-reply redraws while `Stop` remains continuously visible from re-executing; `resolveTurnContainer()` / `collectTurnIds()` collect enclosing turn-wrapper IDs and `blockSnapshotKeys()` / `matchesDisconnectedHistoricalSnapshot()` compare per-call `[functionName, callId, sortedParams]` to distinguish remounted historical calls from repeated identical prompts (e.g., "Continue"); `pendingGeminiDeferredCards` re-evaluates early cards once a late `<user-query>` or response ID mounts; and explicit **Redo** mutations reusing the original `<pre>` rebind cleanly via `mcp:gemini-reused-pre-mutated`.
+- **AI Studio Playground deferred late-text adoption & manual-Run preemption:**
+  - `pages/content/src/render_prescript/src/provenance/aistudioTurnGate.ts`, `pages/content/src/render_prescript/src/renderer/functionBlock.ts`, `components.ts`, and `functionHistory.ts`: enabled `characterData: true` on `bindObserver` filtered by `touchesUserTurn` (ignoring model streaming) to wake `pendingAistudioCards` via `publishBindingSignal()` once late user-turn text arrives (preserving fail-closed boundaries). Manual **Run** / **Run again** clicks while unbound reserve `autoClaims` via `registerAistudioInvocation(..., card)` so subsequent redraws or late text completion never trigger a second execution, without granting auto-delivery authority.
+- **Gemini result-bubble deduplication & stalled-banner cleanup on recovery:**
+  - `pages/content/src/render_prescript/src/renderer/functionResult.ts`: added `readGeminiResultText()` and `isExplicitlyHidden()` to filter duplicate content from `.query-text > .screen-reader-user-query-label` and explicitly hidden mirror nodes (handling prefix states during streaming) while preserving genuinely repeated `<function_result>` blocks in visible prose.
+  - `pages/content/src/render_prescript/src/observer/stalledStreamHandler.ts`, `streamObserver.ts`, and `pages/content/src/render_prescript/src/renderer/functionBlock.ts`: clear a single card's `.stalled-indicator` and `function-stalled` class via `mcp:function-call-completed` once its call closes (leaving still-open sibling segments warned), ignore late `stream-abruptly-ended` events on already-complete cards, and resume abrupt-end monitoring in `monitorNode` when new text streams in after a pause.
+- **Test coverage & tracking of the testing guide:**
+  - `.gitignore` (unignoring `docs/testing.md`), `docs/testing.md`, `pages/content/src/components/sidebar/Instructions/instructionGeneratorCompact.test.ts`, `scripts/dom-tests/{gemini,aistudio,aistudio-apps}.test.ts`, and `scripts/dom-tests/run.mjs` (suite timeout raised to `240000` ms): added regression coverage for the Full instruction pipeline, Apps prefixed meta-tools vs. same-suffix server tools, 60s batching guards, and all fixes above (`68/68` unit tests, `110/110` headless Chrome DOM tests).
+
 ### v0.2.4 (2026-12-01)
 
 - **Effective-surface theme detection for call, result, and system cards:**

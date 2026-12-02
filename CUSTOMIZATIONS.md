@@ -53,6 +53,19 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.md](README.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### v0.2.5（2026-12-02）
+
+- **Gemini 按轮次身份追踪与逻辑调用认领：**
+  - `pages/content/src/render_prescript/src/provenance/geminiTurnGate.ts`、`pages/content/src/render_prescript/src/renderer/functionBlock.ts`、`components.ts`、`functionHistory.ts` 与 `pages/content/src/render_prescript/src/observer/mutationObserver.ts`：为当前确认回复分配稳定 `turnId` 并按「会话 + 轮次 + `call_id`」占位认领，不再让跨轮 `localStorage` 历史阻断新一轮复用相同命令与 `call_id: 1`（同时保留「上次运行 / 再次运行」面板）。
+  - 针对复杂 DOM 变化补充防护：借助 `activeTurnSawStopClear` 防止 `Stop` 持续可见期间同回复重绘造成重复执行；在 `resolveTurnContainer()` / `collectTurnIds()` 向上收集外层稳定轮次容器 ID，并按单条调用 `[functionName, callId, 排序后参数]`（`blockSnapshotKeys()` / `matchesDisconnectedHistoricalSnapshot()`）精准区分旧卡分段重挂与连续相同提问（如「继续」）；建立 `pendingGeminiDeferredCards` 待唤醒队列在晚到的 `<user-query>` 或回复 ID 就绪后恢复调度；对显式 **Redo** 复用原 `<pre>` 节点通过 `mcp:gemini-reused-pre-mutated` 事件解绑旧卡并重新解析。
+- **AI Studio Playground 晚到用户正文延后唤醒与手动 Run 抢占：**
+  - `pages/content/src/render_prescript/src/provenance/aistudioTurnGate.ts`、`pages/content/src/render_prescript/src/renderer/functionBlock.ts`、`components.ts` 与 `functionHistory.ts`：为 `bindObserver` 开启 `characterData: true` 并借助 `touchesUserTurn` 过滤模型侧流式更新，在用户气泡文本后补齐时通过 `publishBindingSignal()` 唤醒 `pendingAistudioCards`（保持 fail-closed 边界）。当卡片尚未完成轮次绑定时若用户先点击 **Run** / **Run again**，经 `registerAistudioInvocation(..., card)` 占住 `autoClaims` 防止重绘或正文补齐后触发第二次执行，且不授予自动回传权限。
+- **Gemini 结果气泡去重与流中断告警恢复清理：**
+  - `pages/content/src/render_prescript/src/renderer/functionResult.ts`：新增 `readGeminiResultText()` 与 `isExplicitlyHidden()`，识别并过滤 Gemini 在 `.query-text > .screen-reader-user-query-label` 与显式隐藏镜像节点中重复包含的消息副本（兼容可见段落尚未渲染全的前缀态），同时完整保留正文中真实存在的多条相同 `<function_result>`。
+  - `pages/content/src/render_prescript/src/observer/stalledStreamHandler.ts`、`streamObserver.ts` 与 `pages/content/src/render_prescript/src/renderer/functionBlock.ts`：当流式调用恢复输出并闭合时，通过 `mcp:function-call-completed` 文档事件精准清理对应卡片的 `.stalled-indicator` 横幅与 `function-stalled` 状态（保留仍在流式的兄弟分段警告），拦截已闭合卡片上迟到的 `stream-abruptly-ended` 事件，并在 `monitorNode` 收到新内容时恢复分段停滞检测定时器。
+- **测试体系与指南纳入版本控制：**
+  - `.gitignore`（放行 `docs/testing.md`）、`docs/testing.md`、`pages/content/src/components/sidebar/Instructions/instructionGeneratorCompact.test.ts`、`scripts/dom-tests/{gemini,aistudio,aistudio-apps}.test.ts` 与 `scripts/dom-tests/run.mjs`（单套件超时调整为 `240000` ms）：补齐 Full 指令流水线、Apps 前缀元工具与同名服务端工具隔离、60 秒合批边界及上述全部修复与反向对照回归（单元测试 `68/68`、无头 Chrome DOM 回归 `110/110`）。
+
 ### v0.2.4（2026-12-01）
 
 - **按宿主容器实际背景亮度同步深/浅卡片主题：**

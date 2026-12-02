@@ -32,11 +32,11 @@ This project supports and acknowledges the LINUX DO community. Thank you for giv
 
 ## Changelog
 
-### v0.2.4 (2026-12-01)
+### v0.2.5 (2026-12-02)
 
-- **Clearer cards on dark backgrounds.** Function-call, result, and system-prompt cards now follow the actual background lightness of their container instead of guessing from page-wide classes, fixing low-contrast text on dark surfaces such as Gemini custom themes.
-- **More reliable meta-tool handling, manual Run, and Disable All.** Prefixed meta-tool calls (such as `webcodex.tool_lookup`) now work reliably; clicking **Run** manually while auto-execute is queued cancels the pending timer so it never runs twice; disabling all tools also blocks meta-tool auto-execution and auto-delivery.
-- **Safer WebCodex and RTK prompts.** Both initial instructions and mid-chat reminders now prefer `run_script` for longer or quote-heavy scripts, distinguish Bash vs. Windows default PowerShell multiline syntax for `run_shell`, keep same-call edit verification, and avoid wrapping slow builds like `pnpm build` in RTK.
+- **Gemini repeated calls across turns and identical follow-ups no longer stall at "Run".** Reusing the same command and `call_id` across turns, sending repeated prompts (such as "Continue"), clicking **Redo**, or mounting a tool card before its user bubble all auto-execute and return the new round's result once while continuing to block historical replays and remounted old cards.
+- **AI Studio Playground tool cards no longer occasionally stall at "Run".** When a tool card renders before its user-turn text finishes mounting, the extension resumes and executes it once after turn confirmation, and avoids running twice if you clicked **Run** manually while waiting.
+- **Fixed duplicated Gemini expanded results and lingering abrupt-stream banners.** Expanding a Gemini history or newly sent **Tool result** card no longer shows the same output twice, and the orange `Stream ended abruptly` banner automatically clears once a paused long-command stream recovers and closes.
 
 > For earlier releases, see the [full changelog (CHANGELOG.en.md)](CHANGELOG.en.md).
 
