@@ -188,3 +188,17 @@ test('connEvent is capped per event per day', () => {
   assert.equal(sent.length, t.MAX_CONN_EVENTS_PER_DAY);
   assert.equal(t.connEvent(s, '2026-11-21', 'mcp_drop', {}).filter(e => e.event === 'mcp_drop').length, 1);
 });
+
+test('clearUninstallUrl always writes an empty URL and reports failures without throwing', async () => {
+  const calls: string[] = [];
+  const ok = await t.clearUninstallUrl({ setUninstallURL: async url => void calls.push(url) });
+  assert.equal(ok, true);
+  assert.deepEqual(calls, ['']);
+
+  const failed = await t.clearUninstallUrl({
+    setUninstallURL: async () => {
+      throw new Error('no permission');
+    },
+  });
+  assert.equal(failed, false);
+});

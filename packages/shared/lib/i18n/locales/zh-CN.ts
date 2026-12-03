@@ -326,6 +326,15 @@ export const zhCN: Record<MessageKey, string> = {
   'options.shareStatsHint':
     '仅发送随机安装ID、扩展版本、浏览器与系统信息、所支持的AI站点使用情况及各功能调用次数。绝不发送对话内容、页面内容、URL、工具名称或参数。',
   'options.firefoxStatsNeedPermission': 'Firefox尚未授予统计权限，因此不会发送任何数据。',
+  'options.aboutTitle': '关于与开源声明',
+  'options.aboutDesc': '本构建及其所打包第三方依赖的许可证信息。',
+  'options.viewThirdPartyNotices': '第三方声明',
+  'options.viewGplLicense': 'GPL-3.0许可证',
+  'options.viewUpstreamLicense': '上游MIT声明',
+  'options.aboutLoading': '正在读取…',
+  'options.aboutLoadError': '无法读取{file}，请重试。',
+  'options.aboutNote':
+    'MCP SuperAssistant G v{version}基于GPL-3.0-or-later自由软件许可发布，并包含Saurabh Patel的MCP SuperAssistant中以MIT许可授权的代码。完整文本随扩展一并打包。',
 
   'grant.title': '允许浏览器访问',
   'grant.allowed': '已允许访问，你可以关闭此窗口。',

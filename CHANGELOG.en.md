@@ -10,6 +10,10 @@
 
 User-facing release history for **MCP SuperAssistant G**.
 
+### v0.2.6 (2026-12-03)
+
+- **Open-source compliance and upstream cleanup.** The package now bundles the GPL-3.0 license, the upstream MIT notice, and the copyright and full license texts of every bundled runtime dependency, with a new **About & Open-Source Notices** card on the Options page. Upstream cover images were removed, the uninstall page URL is actively cleared, and the Google Analytics host permission is requested only when GA keys are configured at build time.
+
 ### v0.2.5 (2026-12-02)
 
 - **Gemini repeated calls across turns and identical follow-ups no longer stall at "Run".** Reusing the same command and `call_id` across turns, sending repeated prompts (such as "Continue"), clicking **Redo**, or mounting a tool card before its user bubble all auto-execute and return the new round's result once while continuing to block historical replays and remounted old cards.

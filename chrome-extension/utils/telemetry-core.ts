@@ -337,3 +337,18 @@ export function gaBody(id: string, e: Ev, common: Props, now = Date.now()) {
     Object.assign(params, { session_id: String(Math.floor(ts / 1000)), engagement_time_msec: 100 });
   return { client_id: id, timestamp_micros: ts * 1000, events: [{ name: e.event, params }] };
 }
+
+/**
+ * Chrome persists setUninstallURL per extension id across updates, so an upgraded build must
+ * actively clear the URL an older version registered. Returns false when the browser call fails.
+ */
+export async function clearUninstallUrl(runtime: {
+  setUninstallURL: (url: string) => Promise<void>;
+}): Promise<boolean> {
+  try {
+    await runtime.setUninstallURL('');
+    return true;
+  } catch {
+    return false;
+  }
+}

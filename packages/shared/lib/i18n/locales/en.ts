@@ -325,6 +325,15 @@ export const en = {
     'Sends a random install id, the extension version, your browser and OS, which supported AI sites you used and how many times each feature ran. Never sends chat content, page content, URLs, tool names or arguments.',
   'options.firefoxStatsNeedPermission':
     'Firefox has not been given permission to share these statistics, so nothing is sent.',
+  'options.aboutTitle': 'About & Open-Source Notices',
+  'options.aboutDesc': 'License information for this build and the third-party packages it bundles.',
+  'options.viewThirdPartyNotices': 'Third-party notices',
+  'options.viewGplLicense': 'GPL-3.0 license',
+  'options.viewUpstreamLicense': 'Upstream MIT notice',
+  'options.aboutLoading': 'Loading…',
+  'options.aboutLoadError': 'Could not read {file}. Try again.',
+  'options.aboutNote':
+    'MCP SuperAssistant G v{version} is free software under GPL-3.0-or-later and includes code from MCP SuperAssistant by Saurabh Patel under the MIT license. Full texts are bundled with the extension.',
 
   'grant.title': 'Allow browser access',
   'grant.allowed': 'Access allowed. You can close this window.',

@@ -3,9 +3,10 @@ import { defineConfig } from 'vite';
 import { watchRebuildPlugin } from '@extension/hmr';
 import react from '@vitejs/plugin-react-swc';
 import deepmerge from 'deepmerge';
-import { IS_DEV, IS_PROD } from '@extension/env';
+import { IS_DEV, IS_DEV_WATCH, IS_PROD } from '@extension/env';
+import { bundledModulesPlugin, bundledModulesTargetForOutDir } from './bundledModulesPlugin.js';
 
-export const watchOption = IS_DEV
+export const watchOption = IS_DEV_WATCH
   ? {
       exclude: [/\/pages\/content-ui\/dist\/.*\.(css)$/],
       chokidar: {
@@ -15,8 +16,9 @@ export const watchOption = IS_DEV
     }
   : undefined;
 
-export const withPageConfig = (config: UserConfig) =>
-  defineConfig(
+export const withPageConfig = (config: UserConfig) => {
+  const bundledTarget = bundledModulesTargetForOutDir(config.build?.outDir);
+  return defineConfig(
     deepmerge(
       {
         define: {
@@ -25,7 +27,7 @@ export const withPageConfig = (config: UserConfig) =>
           'process.env': JSON.stringify({ NODE_ENV: IS_DEV ? 'development' : 'production' }),
         },
         base: '',
-        plugins: [react(), IS_DEV && watchRebuildPlugin({ refresh: true })],
+        plugins: [react(), IS_DEV_WATCH && watchRebuildPlugin({ refresh: true }), bundledTarget && bundledModulesPlugin({ target: bundledTarget })],
         build: {
           sourcemap: IS_DEV,
           minify: IS_PROD,
@@ -40,3 +42,4 @@ export const withPageConfig = (config: UserConfig) =>
       config,
     ),
   );
+};

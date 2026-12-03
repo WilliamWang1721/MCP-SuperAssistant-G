@@ -541,6 +541,8 @@ self.addEventListener('error', event => {
 chrome.runtime.onInstalled.addListener(async details => {
   logger.debug('Extension installed or updated:', details.reason);
   void telemetry.installed(details.reason, details.previousVersion);
+  // Both install and update: drop any uninstall URL persisted under this extension id.
+  void telemetry.clearUninstallUrl();
 
   const currentVersion = chrome.runtime.getManifest().version;
   const installDate = new Date().toISOString();
@@ -618,16 +620,14 @@ initializeExtension()
 const telemetryTick = () =>
   connectionChecked.then(() => telemetry.tick({ connected: isConnected, transport: connectionType, tools: mcpToolCount }));
 void telemetryTick();
-void telemetry.setUninstallUrl();
-telemetryStorage.subscribe(() => void telemetry.setUninstallUrl());
+// Clears the URL registered by older builds on every worker start; onInstalled covers updates.
+void telemetry.clearUninstallUrl();
 chrome.alarms.get(TELEMETRY_ALARM).then(a => {
   // Re-creating on every worker start would reset the period, so only create it once.
   if (!a) void chrome.alarms.create(TELEMETRY_ALARM, { periodInMinutes: HEARTBEAT_EVERY_MINUTES });
 });
 chrome.alarms.onAlarm.addListener(a => {
   if (a.name === TELEMETRY_ALARM) void telemetryTick();
-void telemetry.setUninstallUrl();
-telemetryStorage.subscribe(() => void telemetry.setUninstallUrl());
 });
 
 logger.debug('Background script loaded');

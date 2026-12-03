@@ -65,6 +65,7 @@ pnpm test:dom
 | v0.2.5 · Playground 卡片先于用户正文出现 | 后补正文后本轮工具执行并回传一次；旧卡、跨会话卡、已手动运行的卡和等待时已关闭自动执行的卡都不会被再次触发。 | [Playground DOM] 中的 `Late user-turn text`、`Deferred AI Studio cards with two call_ids`、`A manual Run before user text arrives`、`Deferred adoption fails closed`、`Late user-turn card stays unexecuted` |
 | v0.2.5 · 流式工具卡恢复后的告警 | 同一调用恢复闭合时撤下告警、显示「运行」。全自动模式下执行一次，回传一条含一个结果块的消息。两张卡各自按闭合时机恢复，后出现的调用也能独立提示中断。 | [Gemini DOM] 中的 `Live single-call stream warns once while paused`、`Truly truncated single-call stream keeps its warning`、`Multi-call late segment clears only its own warning`、`Two paused calls recover independently`（两种出现顺序）、`XML function call clears the abrupt warning` |
 | v0.2.5 · Gemini 历史气泡展开重复 | 读屏标题和可见段落各含同一条消息时只展示一份。正文真的有两条时，即使 ID 与输出相同也保留两条，顺序和换行不变。 | [Gemini DOM] 中的 `Gemini screen-reader heading and visible query lines`、`Gemini keeps other result nodes`、`Gemini auto execution and submit then expanding` |
+| v0.2.6 · 开源合规、权限门控与清除卸载链接 | 产物包含 GPL/MIT/第三方声明（覆盖直接/传递 JS 依赖与 Tailwind 3.4.19 原文）且无 `Cover*`；GA 权限与统计卡片按密钥门控；Chrome 省略 `gecko`、Firefox 保留自有 ID；启动与更新主动清除旧卸载链接。 | [许可证单测]、[Manifest 单测]、[遥测单测] 中的 `clearUninstallUrl` |
 
 [Gemini DOM]: ../scripts/dom-tests/gemini.test.ts
 [Playground DOM]: ../scripts/dom-tests/aistudio.test.ts
@@ -75,10 +76,23 @@ pnpm test:dom
 [提示词单测]: ../pages/content/src/components/sidebar/Instructions/instructionGeneratorCompact.test.ts
 [元工具单测]: ../pages/content/src/core/metaTools.test.ts
 [JSONL 解析单测]: ../pages/content/src/render_prescript/src/parser/jsonFunctionParser.test.ts
+[许可证单测]: ../scripts/licenses/generate-third-party-notices.test.ts
+[Manifest 单测]: ../chrome-extension/manifest.test.ts
+[遥测单测]: ../chrome-extension/utils/telemetry-core.test.ts
 
 ## 验收记录
 
 记录提交或构建版本、Chrome 与系统版本、实际使用的工具和运行次数。分别记录构建、DOM 集成测试和实际网页的结果。尚未运行的项目标记为未验证。
+
+### v0.2.6（2026-12-03）
+
+- 变更与验证记录：
+  - 构建：`pnpm build` 通过（`dist/manifest.json` 版本 `0.2.6` / `v0.2.6`，与 `dist-zip/extension-20261203-033700.zip` 全部 22 个文件逐字节一致，`dist/THIRD_PARTY_NOTICES.txt` 收录全部 22 个打包依赖，含 `tailwindcss@3.4.19` 完整 MIT 原文）；`pnpm type-check` 11/11 通过。
+  - 测试：`pnpm test:unit` 79/79 通过；`pnpm test:dom` 110/110 通过（`aistudio.test.ts` 19/19、`aistudio-apps.test.ts` 16/16、`gemini.test.ts` 63/63、`gemini-navigation.test.ts` 2/2、`chatgpt.test.ts` 10/10）；`pnpm dev` 已在隔离副本验证种子构建与 HMR 热更新通过。
+- 用户实机 Chrome 验证（Windows 11 Chrome）：
+  - 同扩展 ID 从 `v0.2.5` 原地升级到 `v0.2.6` 后移除扩展，确认不再跳转 `mcpsuperassistant.ai/uninstalled`。
+  - 加载最新 `dist/` 后确认选项页 **关于与开源声明** 三个按钮页内展开阅读正常且未配置遥测时统计卡片隐藏；Gemini 页面重新加载后确认侧栏设置已移除高思考开关且页面冒烟正常。
+- 尚未实测范围：macOS Chrome 本版人工手测（由 GitHub Actions `macos-latest` CI 覆盖构建、单测、DOM 测试与 ZIP 门禁）、Linux 与 Firefox（暂不支持）及非 WebCodex MCP server。
 
 ### v0.2.5（2026-12-02）
 

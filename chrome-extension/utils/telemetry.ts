@@ -17,9 +17,7 @@ const GA_ID: string | undefined = import.meta.env.CEB_GA_MEASUREMENT_ID;
 const GA_SECRET: string | undefined = import.meta.env.CEB_GA_API_SECRET;
 const GA_ON = !!(GA_ID && GA_SECRET);
 
-// Opened by the browser after an uninstall. With usage statistics on, the page records one anonymous
-// ext_uninstalled event for this install id; with them off it gets no parameters and records nothing.
-export const UNINSTALL_URL = 'https://mcpsuperassistant.ai/uninstalled';
+// Daily rollup alarm. Uninstall URLs registered by older builds are cleared on load/install/update.
 export const TELEMETRY_ALARM = 'telemetry';
 export const HEARTBEAT_EVERY_MINUTES = 180;
 
@@ -64,11 +62,6 @@ async function common(): Promise<Props> {
     // 'new' = installed with this telemetry; 'existing' = updated from a version without it.
     cohort: (await chrome.storage.local.get<{ installCohort?: string }>('installCohort')).installCohort ?? 'unknown',
   };
-}
-
-async function uninstallParams(): Promise<Record<string, string>> {
-  const c = await common();
-  return { i: await installId(), v: String(c.ext_version), b: String(c.browser), e: String(c.env) };
 }
 
 /** Whole days since install, or {} when the install date is unknown (installs from before 0.7). */
@@ -331,13 +324,13 @@ export const telemetry = {
     });
   },
 
-  /** Point the browser's uninstall page at our site; with statistics on, it carries the anonymous id. */
-  async setUninstallUrl() {
-    try {
-      const params = (await enabled()) ? `?${new URLSearchParams({ ...(await uninstallParams()) })}` : '';
-      await chrome.runtime.setUninstallURL(UNINSTALL_URL + params);
-    } catch (e) {
-      logger.debug('[Telemetry] uninstall URL not set:', e);
+  /**
+   * Clear any uninstall URL persisted by an older build. Chrome keeps setUninstallURL per
+   * extension id across updates, so doing nothing would leave upgraded users on the old page.
+   */
+  async clearUninstallUrl() {
+    if (!(await core.clearUninstallUrl(chrome.runtime))) {
+      logger.debug('[Telemetry] uninstall URL not cleared');
     }
   },
 };

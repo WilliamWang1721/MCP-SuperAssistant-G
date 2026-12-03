@@ -7,6 +7,8 @@ const rootDir = resolve(import.meta.dirname);
 const srcDir = resolve(rootDir, 'src');
 
 export default withPageConfig({
+  envDir: resolve(rootDir, '..', '..'),
+  envPrefix: ['VITE_', 'CEB_'],
   resolve: {
     alias: {
       '@src': srcDir,

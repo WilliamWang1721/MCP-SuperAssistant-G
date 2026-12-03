@@ -53,6 +53,12 @@ npx -y @srbhptl39/mcp-superassistant-proxy@0.1.9 --config scripts/crewdispatch-c
 
 以下记录各版本的具体实现细节与故障根因分析。面向用户的简要更新说明见 [README.md](README.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
+### v0.2.6（2026-12-03）
+
+- **开源合规打包与页内查看：** 新增 `packages/vite-config/lib/bundledModulesPlugin.ts`（在 `writeBundle` 阶段收集实际打入产物的直接/传递 JS 模块与 Tailwind Preflight CSS 资产并写入 `.turbo/bundled-modules/{background,content,options}.json`）与 `scripts/licenses/generate-third-party-notices.mjs`，在 `pnpm build`、`base-build` 及 `pnpm dev` 首轮种子构建（`CEB_DEV_SEED=true` / `IS_DEV_SEED`）的 `turbo build` 之后，将根目录 `LICENSE`、`LICENSE-UPSTREAM-MIT` 与生成的 `THIRD_PARTY_NOTICES.txt` 直接输出到 `dist/`（覆盖全部 22 个打包依赖，含 `tailwindcss@3.4.19` 完整 MIT 原文、`scripts/licenses/upstream-licenses/cfworker__json-schema@4.1.6.LICENSE` 原文及 `webextension-polyfill@0.12.0` 的 MPL-2.0 §3.2 源码链接）；选项页新增「关于与开源声明」卡片并支持页内展开 `<pre>` 阅读，避免无后缀许可证文件触发下载。
+- **上游痕迹与遥测收敛：** 删除 `chrome-extension/public/Cover1.jpg`、`Cover2.png`、`Cover3.jpg`、`Cover4.jpg`、`Cover5.jpg`；移除 `UNINSTALL_URL` 与 `setUninstallUrl()`，改为在 service worker 启动及 `chrome.runtime.onInstalled`（install / update）调用 `chrome.runtime.setUninstallURL('')` 清除旧版本持久化的回访地址；`manifest.ts` 仅在 `CEB_GA_MEASUREMENT_ID` 与 `CEB_GA_API_SECRET` 同时存在时申请 `*://*.google-analytics.com/*`，选项页统计卡片也只在配置 PostHog 或 GA 时渲染；Chrome 构建不再写入 `browser_specific_settings` 与上游 `admin@mcpsuperassistant.ai`，Firefox 构建保留自有 `gecko.id`（`mcp-superassistant-g@andrewngcanton-gif.github.io`）与数据采集声明。
+- **CI 校验：** `build-zip.yml` 在构建后检查 `dist/` 三个许可证文件非空、包含 `Saurabh Patel`、`MPL-2.0`、MPL 源码链接与完整许可证正文，并拒绝 `Cover*` 图片；`release-zip.yml` 在所有运行中直接检查最终 `.zip`（含 `node_modules/tailwindcss/LICENSE` 完整正文与防截断校验），打 tag 时额外校验包内 `manifest.json` 的 `version` / `version_name` 与源码标签链接。
+
 ### v0.2.5（2026-12-02）
 
 - **Gemini 按轮次身份追踪与逻辑调用认领：**

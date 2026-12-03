@@ -1,6 +1,75 @@
 import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const packageJson = JSON.parse(readFileSync('./package.json', 'utf8'));
+const moduleDir = dirname(fileURLToPath(import.meta.url));
+const packageJson = JSON.parse(readFileSync(join(moduleDir, 'package.json'), 'utf8'));
+
+/** Build-time env var, falling back to the repository .env for bare `tsc` / test invocations. */
+function readEnv(name: string): string {
+  if (process.env[name] !== undefined) return process.env[name] ?? '';
+  try {
+    const envText = readFileSync(join(moduleDir, '..', '.env'), 'utf8');
+    for (const line of envText.split(/\r?\n/)) {
+      const match = line.match(/^\s*([A-Za-z0-9_]+)\s*=\s*(.*)\s*$/);
+      if (match && match[1] === name) return match[2].replace(/^(['"])(.*)\1$/, '$2');
+    }
+  } catch {
+    // No .env in a bare checkout; treat as unset.
+  }
+  return '';
+}
+
+const isFirefoxBuild = readEnv('CLI_CEB_FIREFOX') === 'true';
+
+/**
+ * GA4 host access is only legitimate when both Measurement Protocol credentials exist at build
+ * time. PostHog-only and telemetry-free builds must not request google-analytics.com.
+ */
+export function hasGaConfigured(env: (name: string) => string): boolean {
+  return Boolean(env('CEB_GA_MEASUREMENT_ID') && env('CEB_GA_API_SECRET'));
+}
+
+export function buildHostPermissions(hasGa: boolean): string[] {
+  return [
+    '*://*.perplexity.ai/*',
+    '*://*.chat.openai.com/*',
+    '*://*.chatgpt.com/*',
+    '*://*.grok.com/*',
+    '*://*.x.com/*',
+    '*://*.twitter.com/*',
+    '*://*.gemini.google.com/*',
+    '*://*.aistudio.google.com/*',
+    '*://*.openrouter.ai/*',
+    ...(hasGa ? ['*://*.google-analytics.com/*'] : []),
+    '*://*.chat.deepseek.com/*',
+    '*://*.t3.chat/*',
+    '*://*.chat.mistral.ai/*',
+    '*://*.github.com/*',
+    '*://*.copilot.github.com/*',
+    '*://*.kimi.com/*',
+    '*://*.kimi.ai/*',
+    '*://*.chat.z.ai/*',
+    '*://*.chat.qwen.ai/*',
+    '*://*.claude.ai/*',
+  ];
+}
+
+export function buildBrowserSpecificSettings(isFirefox: boolean) {
+  if (!isFirefox) return {};
+  return {
+    browser_specific_settings: {
+      gecko: {
+        // Project-owned add-on ID; never the upstream mcpsuperassistant.ai address.
+        id: 'mcp-superassistant-g@andrewngcanton-gif.github.io',
+        // Firefox 140+ built-in consent; telemetry.ts honours it.
+        data_collection_permissions: { required: ['none'], optional: ['technicalAndInteraction'] },
+      },
+    },
+  };
+}
+
+const hasGa = hasGaConfigured(readEnv);
 
 /**
  * @prop default_locale
@@ -21,38 +90,13 @@ const manifest = {
   manifest_version: 3,
   default_locale: 'en',
   name: 'MCP SuperAssistant G',
-  browser_specific_settings: {
-    gecko: {
-      id: 'admin@mcpsuperassistant.ai', // must match the published AMO listing
-      // Firefox 140+ built-in consent; telemetry.ts honours it.
-      data_collection_permissions: { required: ['none'], optional: ['technicalAndInteraction'] },
-    },
-  },
+  // Chrome builds omit this block entirely; Firefox builds keep the project-owned add-on ID and
+  // the data-collection consent declaration.
+  ...buildBrowserSpecificSettings(isFirefoxBuild),
   version: packageJson.version,
-  version_name: 'v0.2.5',
+  version_name: `v${packageJson.version}`,
   description: 'MCP SuperAssistant G',
-  host_permissions: [
-    '*://*.perplexity.ai/*',
-    '*://*.chat.openai.com/*',
-    '*://*.chatgpt.com/*',
-    '*://*.grok.com/*',
-    '*://*.x.com/*',
-    '*://*.twitter.com/*',
-    '*://*.gemini.google.com/*',
-    '*://*.aistudio.google.com/*',
-    '*://*.openrouter.ai/*',
-    '*://*.google-analytics.com/*',
-    '*://*.chat.deepseek.com/*',
-    '*://*.t3.chat/*',
-    '*://*.chat.mistral.ai/*',
-    '*://*.github.com/*',
-    '*://*.copilot.github.com/*',
-    '*://*.kimi.com/*',
-    '*://*.kimi.ai/*',
-    '*://*.chat.z.ai/*',
-    '*://*.chat.qwen.ai/*',
-    '*://*.claude.ai/*',
-  ],
+  host_permissions: buildHostPermissions(hasGa),
 
   permissions: ['storage', 'clipboardWrite', 'tabs', 'scripting', 'activeTab', 'alarms'],
   optional_host_permissions: ['<all_urls>'],
