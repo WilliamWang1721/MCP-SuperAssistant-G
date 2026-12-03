@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { PluginOption } from 'vite';
-import { IS_FIREFOX } from '@extension/env';
+import { IS_FIREFOX, IS_SAFARI } from '@extension/env';
 
 /**
  * make entry point file for content script cache busting
@@ -39,9 +39,9 @@ export function makeEntryPointPlugin(): PluginOption {
           case 'chunk': {
             fs.writeFileSync(path.resolve(outputDir, newFileName), module.code);
 
-            if (IS_FIREFOX) {
+            if (IS_FIREFOX || IS_SAFARI) {
               const contentDirectory = extractContentDir(outputDir);
-              module.code = `import(browser.runtime.getURL("${contentDirectory}/${newFileName}"));`;
+              module.code = `import((globalThis.browser ?? globalThis.chrome).runtime.getURL("${contentDirectory}/${newFileName}"));`;
             } else {
               module.code = `import('./${newFileName}');`;
             }
@@ -59,7 +59,7 @@ export function makeEntryPointPlugin(): PluginOption {
 }
 
 /**
- * Extract content directory from output directory for Firefox
+ * Extract content directory from output directory for Firefox/Safari
  * @param outputDir
  */
 function extractContentDir(outputDir: string) {

@@ -139,7 +139,14 @@ const OptionsInner = () => {
   /* --- Capture shortcut --- */
   const [shortcut, setShortcut] = useState<string | null>(null);
   useEffect(() => {
-    chrome.commands.getAll().then(cmds => setShortcut(cmds.find(c => c.name === 'capture-page')?.shortcut || ''));
+    if (typeof chrome.commands?.getAll === 'function') {
+      chrome.commands
+        .getAll()
+        .then(cmds => setShortcut(cmds.find(c => c.name === 'capture-page')?.shortcut || ''))
+        .catch(() => setShortcut(''));
+    } else {
+      setShortcut('');
+    }
   }, []);
 
   /* --- Denylist --- */
@@ -346,12 +353,18 @@ const OptionsInner = () => {
               <kbd className="rounded-md border border-neutral-300 bg-neutral-100 px-2.5 py-1 font-mono text-xs text-neutral-700 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200">
                 {shortcut === null ? '…' : shortcut || t('options.shortcutNotSet')}
               </kbd>
-              <button
-                type="button"
-                className={buttonClass}
-                onClick={() => chrome.tabs.create({ url: 'chrome://extensions/shortcuts' })}>
-                {t('common.change')}
-              </button>
+              {/Safari\//.test(navigator.userAgent) && !/Chrome\/|Chromium\/|Edg\//.test(navigator.userAgent) ? (
+                <span className="text-xs text-neutral-500 dark:text-neutral-400">
+                  {t('options.safariShortcutHint')}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className={buttonClass}
+                  onClick={() => chrome.tabs.create({ url: 'chrome://extensions/shortcuts' })}>
+                  {t('common.change')}
+                </button>
+              )}
             </div>
           </Field>
 

@@ -24,7 +24,7 @@ const pending = new Map<number, PendingCapture>();
 
 /** Register the command listener. Call once at background startup. */
 export function initCaptureFlow(): void {
-  chrome.commands.onCommand.addListener(command => {
+  chrome.commands?.onCommand?.addListener(command => {
     if (command !== 'capture-page') return;
     handleCapture().catch(err => logger.error('[CaptureFlow] capture failed:', err));
   });
@@ -115,7 +115,7 @@ async function routeToTarget(
       const target = matches.slice().sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0];
       if (target.id != null) {
         await chrome.tabs.update(target.id, { active: true });
-        if (target.windowId != null) await chrome.windows.update(target.windowId, { focused: true });
+        if (target.windowId != null && chrome.windows?.update) { await chrome.windows.update(target.windowId, { focused: true }).catch(() => {}); }
         try {
           await chrome.tabs.sendMessage(target.id, {
             type: 'browser-bridge:insert-capture',

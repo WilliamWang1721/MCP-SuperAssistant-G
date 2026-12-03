@@ -622,12 +622,38 @@ const telemetryTick = () =>
 void telemetryTick();
 // Clears the URL registered by older builds on every worker start; onInstalled covers updates.
 void telemetry.clearUninstallUrl();
-chrome.alarms.get(TELEMETRY_ALARM).then(a => {
+chrome.alarms?.get?.(TELEMETRY_ALARM).then(a => {
   // Re-creating on every worker start would reset the period, so only create it once.
   if (!a) void chrome.alarms.create(TELEMETRY_ALARM, { periodInMinutes: HEARTBEAT_EVERY_MINUTES });
-});
-chrome.alarms.onAlarm.addListener(a => {
+}).catch(() => {});
+chrome.alarms?.onAlarm?.addListener(a => {
   if (a.name === TELEMETRY_ALARM) void telemetryTick();
+});
+
+// Toolbar icon click (used in Safari where `action` is enabled in manifest.json):
+// open or focus the extension Settings page.
+chrome.action?.onClicked?.addListener(() => {
+  const optionsUrl = chrome.runtime.getURL('options/index.html');
+  chrome.tabs
+    .query({ url: `${optionsUrl}*` })
+    .then(async tabs => {
+      const existing = tabs.find(t => t.id != null);
+      if (existing?.id != null) {
+        await chrome.tabs.update(existing.id, { active: true });
+        if (existing.windowId != null && chrome.windows?.update) {
+          await chrome.windows.update(existing.windowId, { focused: true }).catch(() => {});
+        }
+        return;
+      }
+      if (typeof chrome.runtime.openOptionsPage === 'function') {
+        await chrome.runtime.openOptionsPage().catch(() => chrome.tabs.create({ url: optionsUrl }));
+      } else {
+        await chrome.tabs.create({ url: optionsUrl });
+      }
+    })
+    .catch(() => {
+      void chrome.tabs.create({ url: optionsUrl });
+    });
 });
 
 logger.debug('Background script loaded');
@@ -656,12 +682,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 // Granting browser access (from Settings or the access window) turns the AI browser tools on;
 // the user can still switch either toggle off afterwards.
-chrome.permissions.onAdded.addListener(p => {
+chrome.permissions?.onAdded?.addListener(p => {
   if (!p.origins?.includes('<all_urls>')) return;
   void browserBridgeStorage.set(s => ({ ...s, browserToolsEnabled: true, browserControlEnabled: true }));
 });
 
 let grantWindowId: number | undefined;
+let grantTabId: number | undefined;
 
 // --- Enhanced Message Handling ---
 
@@ -688,7 +715,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const { domainDenylist } = await browserBridgeStorage.get();
       const [tabs, hasAllUrls] = await Promise.all([
         listTabsRaw(domainDenylist),
-        chrome.permissions.contains({ origins: ['<all_urls>'] }),
+        typeof chrome.permissions?.contains === 'function' ? chrome.permissions.contains({ origins: ['<all_urls>'] }).catch(() => false) : Promise.resolve(false),
       ]);
       sendResponse({ success: true, tabs, senderTabId: sender.tab?.id, hasAllUrls });
     })().catch(e => sendResponse({ success: false, error: String(e) }));
@@ -715,7 +742,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // Firefox only: usage statistics need the browser's data consent, which updaters were never asked for.
   if (message.type === 'telemetry:consent-needed') {
     (async () => {
-      const perms = (await chrome.permissions.getAll()) as { data_collection?: string[] };
+      const perms = (await chrome.permissions?.getAll?.().catch(() => ({}))) as { data_collection?: string[] };
       const { consentPromptDismissed } = await chrome.storage.local.get('consentPromptDismissed');
       const needed =
         !!perms.data_collection &&
@@ -733,9 +760,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'browser-bridge:request-access' || message.type === 'telemetry:request-consent') {
     const page = message.type === 'telemetry:request-consent' ? '#consent' : '#grant';
+    const targetUrl = chrome.runtime.getURL(`options/index.html${page}`);
+    const isSafariRuntime =
+      typeof navigator !== 'undefined' &&
+      /Safari\//.test(navigator.userAgent) &&
+      !/Chrome\/|Chromium\/|Edg\//.test(navigator.userAgent);
     (async () => {
-      // Re-clicking "Allow access" focuses the open window instead of stacking another.
-      if (grantWindowId !== undefined) {
+      // Re-clicking "Allow access" focuses the open window/tab instead of stacking another.
+      if (grantWindowId !== undefined && chrome.windows?.update) {
         try {
           await chrome.windows.update(grantWindowId, { focused: true });
           return;
@@ -743,21 +775,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           grantWindowId = undefined; // closed since
         }
       }
-      const width = 420;
-      const height = 280;
-      const parent = sender.tab ? await chrome.windows.get(sender.tab.windowId) : undefined;
-      const left = parent?.left !== undefined ? Math.round(parent.left + ((parent.width ?? width) - width) / 2) : undefined;
-      const top = parent?.top !== undefined ? Math.round(parent.top + ((parent.height ?? height) - height) / 3) : undefined;
-      const win = await chrome.windows.create({
-        url: chrome.runtime.getURL(`options/index.html${page}`),
-        type: 'popup',
-        width,
-        height,
-        left,
-        top,
-        focused: true,
-      });
-      grantWindowId = win?.id;
+      if (grantTabId !== undefined) {
+        try {
+          const existing = await chrome.tabs.get(grantTabId);
+          if (existing?.id != null) {
+            await chrome.tabs.update(existing.id, { active: true });
+            return;
+          }
+        } catch {
+          grantTabId = undefined;
+        }
+      }
+      // Safari does not reliably support popup windows via chrome.windows.create({ type: 'popup' }).
+      if (!isSafariRuntime && typeof chrome.windows?.create === 'function') {
+        try {
+          const width = 420;
+          const height = 280;
+          const parent = sender.tab ? await chrome.windows.get(sender.tab.windowId).catch(() => undefined) : undefined;
+          const left = parent?.left !== undefined ? Math.round(parent.left + ((parent.width ?? width) - width) / 2) : undefined;
+          const top = parent?.top !== undefined ? Math.round(parent.top + ((parent.height ?? height) - height) / 3) : undefined;
+          const win = await chrome.windows.create({
+            url: targetUrl,
+            type: 'popup',
+            width,
+            height,
+            left,
+            top,
+            focused: true,
+          });
+          grantWindowId = win?.id;
+          return;
+        } catch {
+          // Fall through to opening a regular tab.
+        }
+      }
+      const tab = await chrome.tabs.create({ url: targetUrl, active: true });
+      grantTabId = tab?.id;
     })().catch(e => logger.warn('[Background] Could not open access window:', e));
     return false;
   }

@@ -5,7 +5,7 @@ import { platform } from 'node:process';
 import type { Manifest } from '@extension/dev-utils';
 import { colorLog, ManifestParser } from '@extension/dev-utils';
 import type { PluginOption } from 'vite';
-import { IS_DEV, IS_FIREFOX } from '@extension/env';
+import { IS_DEV, IS_FIREFOX, IS_SAFARI } from '@extension/env';
 
 const manifestFile = resolve(import.meta.dirname, '..', '..', 'manifest.js');
 const refreshFilePath = resolve(
@@ -24,6 +24,18 @@ const refreshFilePath = resolve(
 const withHMRId = (code: string) => {
   return `(function() {let __HMR_ID = 'chrome-extension-hmr';${code}\n})();`;
 };
+
+const SAFARI_BACKGROUND_HTML = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>MCP SuperAssistant G Background</title>
+  </head>
+  <body>
+    <script type="module" src="background.js"></script>
+  </body>
+</html>
+`;
 
 const getManifestWithCacheBurst = async () => {
   const withCacheBurst = (path: string) => `${path}?${Date.now().toString()}`;
@@ -51,7 +63,11 @@ export default (config: { outDir: string }): PluginOption => {
       addRefreshContentScript(manifest);
     }
 
-    writeFileSync(manifestPath, ManifestParser.convertManifestToString(manifest, IS_FIREFOX));
+    writeFileSync(manifestPath, ManifestParser.convertManifestToString(manifest, IS_FIREFOX, IS_SAFARI));
+
+    if (IS_SAFARI) {
+      writeFileSync(resolve(to, 'background.html'), SAFARI_BACKGROUND_HTML);
+    }
 
     const refreshFileString = readFileSync(refreshFilePath, 'utf-8');
 

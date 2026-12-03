@@ -26,7 +26,14 @@ const locked = core.serial();
 let idPromise: Promise<string> | undefined;
 let devInstall: Promise<boolean> | undefined;
 
-const isDev = () => (devInstall ??= chrome.management.getSelf().then(s => s.installType === 'development'));
+const isDev = () =>
+  (devInstall ??=
+    typeof chrome.management?.getSelf === 'function'
+      ? chrome.management
+          .getSelf()
+          .then(s => s.installType === 'development')
+          .catch(() => false)
+      : Promise.resolve(false));
 
 /** Existing GA clientId reused as the anonymous install id. Throws (=> nothing sent) if storage fails. */
 function installId(): Promise<string> {
@@ -46,7 +53,7 @@ async function enabled(): Promise<boolean> {
   if (!PH_KEY && !GA_ON) return false;
   if (!(await telemetryStorage.get()).enabled) return false;
   // Firefox 140+ built-in data consent (manifest data_collection_permissions).
-  const perms = (await chrome.permissions.getAll()) as { data_collection?: string[] };
+  const perms = (await chrome.permissions?.getAll?.().catch(() => ({}))) as { data_collection?: string[] };
   if (perms.data_collection && !perms.data_collection.includes('technicalAndInteraction')) return false;
   if (await isDev()) return (await chrome.storage.local.get('telemetryDebug')).telemetryDebug === true;
   return true;
@@ -56,8 +63,8 @@ async function common(): Promise<Props> {
   const ua = navigator.userAgent;
   return {
     ext_version: chrome.runtime.getManifest().version,
-    browser: ua.includes('Firefox/') ? 'firefox' : ua.includes('Edg/') ? 'edge' : 'chrome',
-    os: (await chrome.runtime.getPlatformInfo()).os,
+    browser: ua.includes('Firefox/') ? 'firefox' : ua.includes('Edg/') ? 'edge' : ua.includes('Safari/') && !ua.includes('Chrome/') && !ua.includes('Chromium/') ? 'safari' : 'chrome',
+    os: (await chrome.runtime?.getPlatformInfo?.().catch(() => ({ os: 'unknown' })))?.os ?? 'unknown',
     env: (await isDev()) ? 'dev' : 'prod',
     // 'new' = installed with this telemetry; 'existing' = updated from a version without it.
     cohort: (await chrome.storage.local.get<{ installCohort?: string }>('installCohort')).installCohort ?? 'unknown',
@@ -305,7 +312,7 @@ export const telemetry = {
   async tick(mcp: { connected: boolean; transport: string; tools: number }) {
     const hb = async (): Promise<Props> => {
       const bb = await browserBridgeStorage.get();
-      const fullAccess = await chrome.permissions.contains({ origins: ['<all_urls>'] });
+      const fullAccess = typeof chrome.permissions?.contains === 'function' ? await chrome.permissions.contains({ origins: ['<all_urls>'] }).catch(() => false) : false;
       return {
         mcp_connected: mcp.connected,
         transport: mcp.transport,

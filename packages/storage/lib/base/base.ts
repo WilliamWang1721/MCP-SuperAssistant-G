@@ -74,14 +74,16 @@ export function createStorage<D = string>(key: string, fallback: D, config?: Sto
     config?.sessionAccessForContentScripts === true
   ) {
     checkStoragePermission(storageEnum);
-    chrome?.storage[storageEnum]
-      .setAccessLevel({
-        accessLevel: SessionAccessLevelEnum.ExtensionPagesAndContentScripts,
-      })
-      .catch(error => {
-        console.warn(error);
-        console.warn('Please call setAccessLevel into different context, like a background script.');
-      });
+    if (typeof chrome?.storage?.[storageEnum]?.setAccessLevel === 'function') {
+      chrome.storage[storageEnum]
+        .setAccessLevel({
+          accessLevel: SessionAccessLevelEnum.ExtensionPagesAndContentScripts,
+        })
+        .catch(error => {
+          console.warn(error);
+          console.warn('Please call setAccessLevel into different context, like a background script.');
+        });
+    }
     globalSessionAccessLevelFlag = true;
   }
 
@@ -143,9 +145,18 @@ export function createStorage<D = string>(key: string, fallback: D, config?: Sto
     _emitChange();
   }
 
-  // Register listener for live updates for our storage area
+  // Register listener for live updates for our storage area.
+  // Safari < 18.4 does not expose StorageArea.onChanged, so fall back to chrome.storage.onChanged.
   if (liveUpdate) {
-    chrome?.storage[storageEnum].onChanged.addListener(_updateFromStorageOnChanged);
+    if (typeof chrome?.storage?.[storageEnum]?.onChanged?.addListener === 'function') {
+      chrome.storage[storageEnum].onChanged.addListener(_updateFromStorageOnChanged);
+    } else if (typeof chrome?.storage?.onChanged?.addListener === 'function') {
+      chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === storageEnum) {
+          void _updateFromStorageOnChanged(changes);
+        }
+      });
+    }
   }
 
   return {

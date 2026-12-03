@@ -255,7 +255,7 @@ const parseTabId = (value: unknown): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 
-const hasAllUrls = () => chrome.permissions.contains({ origins: ['<all_urls>'] });
+const hasAllUrls = () => typeof chrome.permissions?.contains === 'function' ? chrome.permissions.contains({ origins: ['<all_urls>'] }).catch(() => false) : Promise.resolve(false);
 
 /** Wait until a tab finishes loading (or timeout). */
 async function waitForComplete(tabId: number, timeoutMs = 10000): Promise<chrome.tabs.Tab> {
@@ -372,7 +372,7 @@ export interface TabInfo {
 
 /** List shareable tabs (excludes browser/extension pages and denylisted sites). */
 export async function listTabsRaw(denylist: string[]): Promise<TabInfo[]> {
-  const tabs = await chrome.tabs.query({ windowType: 'normal' });
+  const tabs = await chrome.tabs.query({ windowType: 'normal' }).catch(() => chrome.tabs.query({}));
   return tabs
     .filter(t => !tabExclusionReason(t, denylist))
     .map(t => ({
@@ -695,7 +695,7 @@ async function focusTab(args: Record<string, unknown>, denylist: string[]) {
   const reason = tabExclusionReason(tab, denylist);
   if (reason) return textResult(reason);
   await chrome.tabs.update(tabId, { active: true });
-  if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
+  if (tab.windowId != null && chrome.windows?.update) { await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {}); }
   return textResult(`Focused tab ${tabId}.`);
 }
 

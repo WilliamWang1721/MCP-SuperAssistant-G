@@ -21,6 +21,7 @@ function readEnv(name: string): string {
 }
 
 const isFirefoxBuild = readEnv('CLI_CEB_FIREFOX') === 'true';
+const isSafariBuild = readEnv('CLI_CEB_SAFARI') === 'true';
 
 /**
  * GA4 host access is only legitimate when both Measurement Protocol credentials exist at build
@@ -30,7 +31,7 @@ export function hasGaConfigured(env: (name: string) => string): boolean {
   return Boolean(env('CEB_GA_MEASUREMENT_ID') && env('CEB_GA_API_SECRET'));
 }
 
-export function buildHostPermissions(hasGa: boolean): string[] {
+export function buildHostPermissions(hasGa: boolean, isSafari = false): string[] {
   return [
     '*://*.perplexity.ai/*',
     '*://*.chat.openai.com/*',
@@ -43,6 +44,7 @@ export function buildHostPermissions(hasGa: boolean): string[] {
     '*://*.openrouter.ai/*',
     ...(hasGa ? ['*://*.google-analytics.com/*'] : []),
     '*://*.chat.deepseek.com/*',
+    '*://*.kagi.com/*',
     '*://*.t3.chat/*',
     '*://*.chat.mistral.ai/*',
     '*://*.github.com/*',
@@ -52,10 +54,22 @@ export function buildHostPermissions(hasGa: boolean): string[] {
     '*://*.chat.z.ai/*',
     '*://*.chat.qwen.ai/*',
     '*://*.claude.ai/*',
+    ...(isSafari
+      ? ['http://localhost/*', 'http://127.0.0.1/*', 'https://localhost/*', 'https://127.0.0.1/*']
+      : []),
   ];
 }
 
-export function buildBrowserSpecificSettings(isFirefox: boolean) {
+export function buildBrowserSpecificSettings(isFirefox: boolean, isSafari = false) {
+  if (isSafari) {
+    return {
+      browser_specific_settings: {
+        safari: {
+          strict_min_version: '16.4',
+        },
+      },
+    };
+  }
   if (!isFirefox) return {};
   return {
     browser_specific_settings: {
@@ -81,7 +95,7 @@ const hasGa = hasGaConfigured(readEnv);
  * (you can delete if you only want a chrome extension)
  *
  * @prop permissions
- * Firefox doesn't support sidePanel (It will be deleted in manifest parser)
+ * Firefox/Safari don't support sidePanel (It will be deleted in manifest parser)
  *
  * @prop content_scripts
  * css: ['content.css'], // public folder
@@ -90,13 +104,13 @@ const manifest = {
   manifest_version: 3,
   default_locale: 'en',
   name: 'MCP SuperAssistant G',
-  // Chrome builds omit this block entirely; Firefox builds keep the project-owned add-on ID and
-  // the data-collection consent declaration.
-  ...buildBrowserSpecificSettings(isFirefoxBuild),
+  // Chrome builds omit this block entirely; Firefox keeps the gecko ID + data consent;
+  // Safari declares strict_min_version 16.4.
+  ...buildBrowserSpecificSettings(isFirefoxBuild, isSafariBuild),
   version: packageJson.version,
   version_name: `v${packageJson.version}`,
   description: 'MCP SuperAssistant G',
-  host_permissions: buildHostPermissions(hasGa),
+  host_permissions: buildHostPermissions(hasGa, isSafariBuild),
 
   permissions: ['storage', 'clipboardWrite', 'tabs', 'scripting', 'activeTab', 'alarms'],
   optional_host_permissions: ['<all_urls>'],

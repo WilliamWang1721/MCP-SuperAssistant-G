@@ -308,6 +308,7 @@ export const en = {
   'options.pageCaptureDesc': 'Send the page you are on to an AI chat with a keyboard shortcut.',
   'options.shortcutLabel': 'Shortcut',
   'options.shortcutNotSet': 'Not set',
+  'options.safariShortcutHint': 'Manage in Safari Settings → Extensions or macOS Keyboard Shortcuts',
   'options.sendToLabel': 'Send to',
   'options.openExistingTab': 'Use an open tab if there is one',
   'options.openNewTab': 'Always open a new tab',

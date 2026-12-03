@@ -327,7 +327,7 @@ export class RemoteConfigManager {
       let broadcastCount = 0;
       
       for (const tab of tabs) {
-        if (tab.id && tab.url && !tab.url.startsWith('chrome://') && !tab.url.startsWith('chrome-extension://')) {
+        if (tab.id && tab.url && (tab.url.startsWith('http://') || tab.url.startsWith('https://'))) {
           try {
             await chrome.tabs.sendMessage(tab.id, {
               type: 'remote-config:adapter-configs-updated',

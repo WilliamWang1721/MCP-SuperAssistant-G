@@ -310,6 +310,7 @@ export const zhCN: Record<MessageKey, string> = {
   'options.pageCaptureDesc': '通过快捷键将当前页面发送到AI对话。',
   'options.shortcutLabel': '快捷键',
   'options.shortcutNotSet': '未设置',
+  'options.safariShortcutHint': '请在Safari设置→扩展或macOS键盘快捷键中查看',
   'options.sendToLabel': '发送到',
   'options.openExistingTab': '优先使用已打开的标签页',
   'options.openNewTab': '总是打开新标签页',

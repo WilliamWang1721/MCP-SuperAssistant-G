@@ -8,6 +8,7 @@ interface ICebEnv {
 interface ICebCliEnv {
   readonly CLI_CEB_DEV: string;
   readonly CLI_CEB_FIREFOX: string;
+  readonly CLI_CEB_SAFARI: string;
 }
 
 export type IEnv = ICebEnv & ICebCliEnv & typeof dynamicEnvValues;

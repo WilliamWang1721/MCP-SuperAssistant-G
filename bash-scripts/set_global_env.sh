@@ -3,6 +3,7 @@
 # Default values
 CLI_CEB_DEV=false
 CLI_CEB_FIREFOX=false
+CLI_CEB_SAFARI=false
 
 validate_is_boolean() {
   if [[ "$1" != "true" && "$1" != "false" ]]; then
@@ -44,6 +45,10 @@ parse_arguments() {
         CLI_CEB_FIREFOX="$value"
         validate_is_boolean "$CLI_CEB_FIREFOX" "CLI_CEB_FIREFOX"
         ;;
+      CLI_CEB_SAFARI)
+        CLI_CEB_SAFARI="$value"
+        validate_is_boolean "$CLI_CEB_SAFARI" "CLI_CEB_SAFARI"
+        ;;
       *)
         cli_values+=("$key=$value")
         ;;
@@ -82,6 +87,7 @@ create_new_file() {
     echo "# THOSE VALUES ARE EDITABLE ONLY VIA CLI"
     echo "CLI_CEB_DEV=$CLI_CEB_DEV"
     echo "CLI_CEB_FIREFOX=$CLI_CEB_FIREFOX"
+    echo "CLI_CEB_SAFARI=$CLI_CEB_SAFARI"
     for value in "${cli_values[@]}"; do
       echo "$value"
     done
