@@ -48,12 +48,12 @@ This project supports and acknowledges the LINUX DO community. Thank you for giv
 
 ## Comparison
 
-| Scenario / Experience | Manual copy-paste | Upstream MCP SuperAssistant | **MCP SuperAssistant G** |
-| --- | --- | --- | --- |
-| **Multi-turn & concurrent tool calls** | Hand-carry every step—slow and error-prone | Concurrent calls freeze on a spinner or split prematurely | Waits for the whole batch (incl. >60s calls) then sends one combined result, fully automatic |
-| **Reloading or browsing historical chats** | Rely entirely on manual re-sends | Historical tool cards may re-run automatically | Blocks historical replays and remounted old cards; switching chats cancels stale results |
-| **Token & context cost** | Re-send full instructions every turn | Verbose tool instructions eat context | Compact instructions + optional RTK compression for verbose CLI outputs |
-| **Localization, AI Studio Build/Apps & setup** | — | English-only and requires a source build | ZH/EN UI, AI Studio Build/Apps support, and a `.zip` you can load without building |
+| Scenario / Experience | Manual copy-paste | **MCP SuperAssistant G** |
+| --- | --- | --- |
+| **Multi-turn & concurrent tool calls** | Hand-carry every step—slow and error-prone | Waits for the whole batch (incl. >60s calls) then sends one combined result, fully automatic |
+| **Reloading or browsing historical chats** | Rely entirely on manual re-sends | Blocks historical replays and remounted old cards; switching chats cancels stale results |
+| **Token & context cost** | Re-send full instructions every turn | Compact instructions + optional RTK compression for verbose CLI outputs |
+| **Localization, AI Studio Build/Apps & setup** | — | ZH/EN UI, AI Studio Build/Apps support, and a `.zip` you can load without building |
 
 ## Install in Chrome
 
