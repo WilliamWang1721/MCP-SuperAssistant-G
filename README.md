@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  把 Google AI Studio 与 Gemini 网页版订阅变成一台免 API 账单焦虑的本地 AI 编程助手——自动完成「多轮读码 / 搜码 → 改文件 → 跑构建与测试 → 回传结果」的完整闭环。
+  把 Google AI Studio 与 Gemini 网页版订阅变成一个免 API 账单焦虑的本地 AI 编程助手——自动完成「多轮读码 / 搜码 → 改文件 → 跑构建与测试 → 回传结果」的完整闭环。
 </p>
 
 <p align="center">
